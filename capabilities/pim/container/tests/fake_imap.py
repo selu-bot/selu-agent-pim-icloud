@@ -1,6 +1,6 @@
 """A small IMAP server that lives inside the test process.
 
-It speaks just enough IMAP for the mail tools: LOGIN, EXAMINE, SEARCH,
+It speaks just enough IMAP for the mail tools: LOGIN, LIST, EXAMINE, SEARCH,
 FETCH (headers), IDLE, NOOP and LOGOUT, over a plain local socket.  The
 tests point the capability at it, so the real imaplib code runs and no
 real mailbox is ever touched.
@@ -78,6 +78,10 @@ class FakeImapServer:
         self.send_uidnext = send_uidnext
         self.flags_after_literal = flags_after_literal
         self.refuse_login = False
+        # The folders the account has.  None: whatever is asked for exists.
+        self.folders: Optional[list[str]] = None
+        # Folders that are there and still cannot be opened.
+        self.broken_folders: set[str] = set()
         # Called once, the moment a connection starts to idle, before the
         # server answers: lets a test deliver a mail right in that gap.
         self.on_idle_start: Optional[Callable[[], None]] = None
@@ -163,7 +167,18 @@ class FakeImapServer:
                         send(f"{tag} NO [AUTHENTICATIONFAILED] wrong password\r\n".encode())
                         continue
                     self.logins += 1
+                elif command == "LIST":
+                    for name in self.folders or ["INBOX"]:
+                        send(f'* LIST (\\HasNoChildren) "/" "{name}"\r\n'.encode())
                 elif command in ("EXAMINE", "SELECT"):
+                    folder = arguments.strip()
+                    if folder.startswith('"') and folder.endswith('"'):
+                        folder = folder[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+                    if folder in self.broken_folders or (
+                        self.folders is not None and folder not in self.folders
+                    ):
+                        send(f"{tag} NO [NONEXISTENT] server detail about {folder}\r\n".encode())
+                        continue
                     with self.mailbox.lock:
                         count, next_uid = len(self.mailbox.messages), self.mailbox.next_uid
                     send(f"* FLAGS (\\Seen)\r\n* {count} EXISTS\r\n* 0 RECENT\r\n".encode())
@@ -203,9 +218,13 @@ class FakeImapServer:
         since = None
         if "SINCE" in words:
             since = datetime.strptime(words[words.index("SINCE") + 1], "%d-%b-%Y").date()
-        above = None
+        above = exactly = None
         if "UID" in words:
-            above = int(words[words.index("UID") + 1].split(":")[0])
+            wanted = words[words.index("UID") + 1]
+            if ":" in wanted:
+                above = int(wanted.split(":")[0])
+            else:
+                exactly = int(wanted)
         with self.mailbox.lock:
             messages = list(self.mailbox.messages)
         found = []
@@ -216,6 +235,8 @@ class FakeImapServer:
                 continue
             if above is not None and message["uid"] < above and message is not messages[-1]:
                 # `n:*` reaches the highest message even when it is below n.
+                continue
+            if exactly is not None and message["uid"] != exactly:
                 continue
             found.append(message["uid"] if by_uid else seq)
         return found

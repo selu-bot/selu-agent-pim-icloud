@@ -76,6 +76,106 @@ class ToolFailure(Exception):
     def response_message(self) -> str:
         return f"{self.code}: {self.public_message}"
 
+
+# What goes back when the cause is nothing the person can act on.  The
+# cause itself is logged, never shown.
+GENERIC_FAILURE = "The requested operation could not be completed."
+MAX_NAMES_SHOWN = 40
+
+
+def internal_failure(tool: str) -> ToolFailure:
+    return ToolFailure(f"{tool}_failed", GENERIC_FAILURE)
+
+
+def authentication_failed() -> ToolFailure:
+    return ToolFailure(
+        "authentication_failed",
+        "iCloud rejected the email address or app-specific password.",
+    )
+
+
+def missing_credentials() -> ToolFailure:
+    return ToolFailure(
+        "missing_credentials",
+        "The iCloud email address and app-specific password are required.",
+    )
+
+
+def shown(value: Any) -> str:
+    """A name the caller gave or the account holds, fit for a sentence."""
+    text = " ".join(str(value).split())
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
+def name_list(names: list) -> str:
+    """Names that exist, as the end of a sentence."""
+    names = [shown(name) for name in names if name]
+    if not names:
+        return "none"
+    listed = ", ".join(names[:MAX_NAMES_SHOWN])
+    if len(names) > MAX_NAMES_SHOWN:
+        listed += f" and {len(names) - MAX_NAMES_SHOWN} more"
+    return listed
+
+
+def read_date(name: str, value: Any) -> Optional[datetime]:
+    """A date/time argument that may be left out.  One that is given and
+    cannot be read is said, not passed over."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    parsed = parse_iso_datetime(value)
+    if parsed is None:
+        raise ToolFailure(
+            "invalid_date",
+            f"{name} could not be read as a date. "
+            "Use ISO 8601, for example 2026-03-01T09:30:00Z.",
+        )
+    return parsed
+
+
+def mail_failure(exc: Exception) -> Optional[ToolFailure]:
+    """The failure of a mailbox call the person can do something about."""
+    if isinstance(exc, (imaplib.IMAP4.abort, OSError, EOFError)):
+        return ToolFailure(
+            "imap_unavailable",
+            "The iCloud mailbox could not be reached. Try again later.",
+        )
+    return None
+
+
+def calendar_failure(exc: Exception) -> Optional[ToolFailure]:
+    """The failure of a calendar call the person can do something about."""
+    if isinstance(exc, caldav.lib.error.AuthorizationError):
+        return authentication_failed()
+    if isinstance(exc, OSError):
+        # Includes what `requests` raises when the server does not answer.
+        return ToolFailure(
+            "calendar_unavailable",
+            "The iCloud calendar server could not be reached. Try again later.",
+        )
+    return None
+
+
+def visible_failure(
+    tool: str,
+    exc: Exception,
+    classify: Callable[[Exception], Optional[ToolFailure]],
+) -> ToolFailure:
+    """What a tool answers when it was stopped by `exc`: a failure with a
+    sentence of its own when there is one, the generic one otherwise.  What
+    the server said stays in the log."""
+    if isinstance(exc, ToolFailure):
+        return exc
+    failure = classify(exc)
+    if failure is None:
+        log.error(
+            "%s failed: %s\n%s", tool, exc,
+            "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
+        )
+        return internal_failure(tool)
+    log.warning("%s: %s (%s: %s)", tool, failure.code, type(exc).__name__, exc)
+    return failure
+
 # IMAP calls get longer than SMTP: a large folder can take a while to answer.
 IMAP_TIMEOUT_SECONDS = 60
 
@@ -99,6 +199,73 @@ STOP_CHECK_SECONDS = 1.0
 def open_imap(server: str, port: int) -> imaplib.IMAP4:
     """Open a connection to the IMAP server (not logged in yet)."""
     return imaplib.IMAP4_SSL(server, port, timeout=IMAP_TIMEOUT_SECONDS)
+
+
+def imap_login(conn: imaplib.IMAP4, email_addr: str, password: str) -> None:
+    """Log in.  A refusal is the one thing the person can put right."""
+    try:
+        conn.login(email_addr, password)
+    except imaplib.IMAP4.abort:
+        raise
+    except imaplib.IMAP4.error as exc:
+        log.warning("IMAP: login refused (%s)", exc)
+        try:
+            conn.shutdown()
+        except Exception:
+            pass
+        raise authentication_failed() from None
+
+
+def list_folders(conn: imaplib.IMAP4) -> list[str]:
+    """The names of the folders that can be opened; empty when the server
+    does not say."""
+    try:
+        status, lines = conn.list()
+    except (imaplib.IMAP4.error, OSError):
+        return []
+    if status != "OK":
+        return []
+    names = []
+    for line in lines or []:
+        if isinstance(line, tuple):
+            # A name sent as a literal.
+            line = line[0] + b' "' + line[1].replace(b'"', b'\\"') + b'"'
+        if not isinstance(line, bytes):
+            continue
+        text = line.decode("utf-8", errors="replace")
+        if re.search(r"\\Noselect", text.partition(")")[0], re.IGNORECASE):
+            continue
+        match = re.search(r'(?P<mailbox>"(?:\\.|[^"\\])*"|[^\s]+)\s*$', text)
+        if match is None:
+            continue
+        name = match.group("mailbox")
+        if name.startswith('"') and name.endswith('"'):
+            name = re.sub(r"\\(.)", r"\1", name[1:-1])
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def open_folder(conn: imaplib.IMAP4, folder: str, tool: str) -> None:
+    """Select a folder for reading, or say which folders there are."""
+    try:
+        status, answer = conn.select(quote_imap_mailbox(folder), readonly=True)
+    except imaplib.IMAP4.abort:
+        raise
+    except imaplib.IMAP4.error as exc:
+        status, answer = "NO", [str(exc)]
+    if status == "OK":
+        return
+    log.warning("%s: folder %r could not be opened: %s", tool, folder, answer)
+    names = list_folders(conn)
+    if not names or folder in names:
+        # It is there (or nothing is known): not a matter of the name.
+        raise internal_failure(tool)
+    raise ToolFailure(
+        "unknown_folder",
+        f"The mailbox folder '{shown(folder)}' does not exist. "
+        f"Available folders: {name_list(names)}.",
+    )
 
 
 class ImapManager:
@@ -132,7 +299,7 @@ class ImapManager:
         """Create a fresh IMAP connection."""
         log.info("IMAP: connecting to %s:%d as %s", self._server, self._port, self._email)
         conn = open_imap(self._server, self._port)
-        conn.login(self._email, self._password)
+        imap_login(conn, self._email, self._password)
         log.info("IMAP: connected")
         return conn
 
@@ -571,6 +738,7 @@ def handle_check_email(args: dict, imap: ImapManager) -> str:
     except (TypeError, ValueError):
         limit = 20
     since_date = args.get("since_date")
+    since = read_date("since_date", since_date)
     unseen_only = parse_flag(args.get("unseen_only"))
     oldest_first = parse_flag(args.get("oldest_first"))
 
@@ -579,11 +747,7 @@ def handle_check_email(args: dict, imap: ImapManager) -> str:
 
     try:
         def _run(conn: imaplib.IMAP4) -> str:
-            status, _ = conn.select(folder, readonly=True)
-            if status != "OK":
-                return json.dumps({"error": f"Could not open folder '{folder}'"})
-
-            since = parse_iso_datetime(since_date)
+            open_folder(conn, folder, "check_email")
 
             # Build IMAP search criteria
             criteria = []
@@ -598,7 +762,8 @@ def handle_check_email(args: dict, imap: ImapManager) -> str:
             search_str = " ".join(criteria) if criteria else "ALL"
             status, data = conn.search(None, search_str)
             if status != "OK":
-                return json.dumps({"error": "Search failed"})
+                log.error("check_email: search failed: %s", data)
+                raise internal_failure("check_email")
             if data[0] is None:
                 raise imaplib.IMAP4.abort("search returned None data")
 
@@ -666,15 +831,21 @@ def handle_check_email(args: dict, imap: ImapManager) -> str:
 
         return imap.run("check_email", _run)
     except Exception as e:
-        log.error("check_email failed: %s\n%s", e, traceback.format_exc())
-        return json.dumps({"error": f"Failed to check email: {str(e)}"})
+        raise visible_failure("check_email", e, mail_failure) from None
 
 
 def handle_get_email(args: dict, imap: ImapManager) -> str:
     """Read the full content of a specific email."""
-    email_id = args.get("email_id")
+    email_id = str(args.get("email_id") or "").strip()
     if not email_id:
-        return json.dumps({"error": "email_id is required"})
+        raise ToolFailure("invalid_arguments", "An email id is required.")
+    not_found = ToolFailure(
+        "email_not_found",
+        "No email with this id is in the inbox. "
+        "Use the id of a check_email or search_emails item.",
+    )
+    if not email_id.isdigit():
+        raise not_found
 
     log.info("get_email: id=%s", email_id)
 
@@ -707,6 +878,7 @@ def handle_get_email(args: dict, imap: ImapManager) -> str:
 
             raw_email = None
             last_data = None
+            exists = True
             for attempt_name, fetch_fn in fetch_attempts:
                 status, data = fetch_fn()
                 last_data = data
@@ -724,6 +896,8 @@ def handle_get_email(args: dict, imap: ImapManager) -> str:
             if raw_email is None:
                 # Fallback: resolve UID -> message sequence number, then FETCH by sequence.
                 seq_status, seq_data = conn.uid("SEARCH", None, f"UID {email_id}")
+                if seq_status == "OK" and not (seq_data and seq_data[0] and seq_data[0].split()):
+                    exists = False
                 if seq_status == "OK" and seq_data and seq_data[0]:
                     seq_ids = seq_data[0].split()
                     if seq_ids:
@@ -733,10 +907,12 @@ def handle_get_email(args: dict, imap: ImapManager) -> str:
                         if status == "OK" and data and data[0] is not None:
                             raw_email = extract_raw_email(data)
 
+            if raw_email is None and not exists:
+                raise not_found
             if raw_email is None:
                 log.error("get_email: unexpected IMAP response structure for id=%s: %s",
                           email_id, [(type(item).__name__, item[:100] if isinstance(item, bytes) else item) for item in (last_data or [])])
-                return json.dumps({"error": "Could not parse email data"})
+                raise internal_failure("get_email")
 
             msg = email.message_from_bytes(raw_email)
             text_body, html_body = get_email_body(msg)
@@ -761,8 +937,7 @@ def handle_get_email(args: dict, imap: ImapManager) -> str:
 
         return imap.run("get_email", _run)
     except Exception as e:
-        log.error("get_email failed: %s\n%s", e, traceback.format_exc())
-        return json.dumps({"error": f"Failed to read email: {str(e)}"})
+        raise visible_failure("get_email", e, mail_failure) from None
 
 
 def handle_send_email(
@@ -1012,9 +1187,9 @@ def handle_search_emails(args: dict, imap: ImapManager) -> str:
     query = args.get("query")
     from_addr = args.get("from_addr")
     subject_filter = args.get("subject")
-    since_date = args.get("since_date")
-    before_date = args.get("before_date")
-    folder = args.get("folder", "INBOX")
+    since = read_date("since_date", args.get("since_date"))
+    before = read_date("before_date", args.get("before_date"))
+    folder = args.get("folder") or "INBOX"
     limit = args.get("limit", 20)
 
     log.info("search_emails: query=%s from=%s subject=%s folder=%s",
@@ -1022,9 +1197,7 @@ def handle_search_emails(args: dict, imap: ImapManager) -> str:
 
     try:
         def _run(conn: imaplib.IMAP4_SSL) -> str:
-            status, _ = conn.select(folder, readonly=True)
-            if status != "OK":
-                return json.dumps({"error": f"Could not open folder '{folder}'"})
+            open_folder(conn, folder, "search_emails")
 
             # Build search criteria
             criteria = []
@@ -1034,23 +1207,16 @@ def handle_search_emails(args: dict, imap: ImapManager) -> str:
                 criteria.append(f'FROM "{from_addr}"')
             if subject_filter:
                 criteria.append(f'SUBJECT "{subject_filter}"')
-            if since_date:
-                try:
-                    dt = datetime.fromisoformat(since_date.replace("Z", "+00:00"))
-                    criteria.append(f'SINCE {imap_date_str(dt)}')
-                except ValueError:
-                    pass
-            if before_date:
-                try:
-                    dt = datetime.fromisoformat(before_date.replace("Z", "+00:00"))
-                    criteria.append(f'BEFORE {imap_date_str(dt)}')
-                except ValueError:
-                    pass
+            if since:
+                criteria.append(f'SINCE {imap_date_str(since)}')
+            if before:
+                criteria.append(f'BEFORE {imap_date_str(before)}')
 
             search_str = " ".join(criteria) if criteria else "ALL"
             status, data = conn.search(None, search_str)
             if status != "OK":
-                return json.dumps({"error": "Search failed"})
+                log.error("search_emails: search failed: %s", data)
+                raise internal_failure("search_emails")
             if data[0] is None:
                 raise imaplib.IMAP4.abort("search returned None data")
 
@@ -1092,8 +1258,7 @@ def handle_search_emails(args: dict, imap: ImapManager) -> str:
 
         return imap.run("search_emails", _run)
     except Exception as e:
-        log.error("search_emails failed: %s\n%s", e, traceback.format_exc())
-        return json.dumps({"error": f"Failed to search emails: {str(e)}"})
+        raise visible_failure("search_emails", e, mail_failure) from None
 
 
 # ── Inbox listener ───────────────────────────────────────────────────────────
@@ -1120,13 +1285,11 @@ class InboxWatch:
 
     def open(self) -> None:
         if not self._email or not self._password:
-            raise ValueError("EMAIL_ADDRESS and APP_PASSWORD are required")
+            raise missing_credentials()
         conn = open_imap(self._server, self._port)
         self._conn = conn
-        conn.login(self._email, self._password)
-        status, _ = conn.select(self._folder, readonly=True)
-        if status != "OK":
-            raise imaplib.IMAP4.error(f"Could not open folder '{self._folder}'")
+        imap_login(conn, self._email, self._password)
+        open_folder(conn, self._folder, "watch_inbox")
         self.uid_validity = self._response_number("UIDVALIDITY") or "0"
         uid_next = self._response_number("UIDNEXT")
         self.uid_next = int(uid_next) if uid_next else self._highest_uid() + 1
@@ -1336,8 +1499,7 @@ def handle_watch_inbox_once(args: dict, config: dict) -> str:
     try:
         return json.dumps(next(chunks))
     except Exception as e:
-        log.error("watch_inbox failed: %s\n%s", e, traceback.format_exc())
-        return json.dumps({"error": f"Failed to watch the inbox: {str(e)}"})
+        raise visible_failure("watch_inbox", e, mail_failure) from None
     finally:
         chunks.close()
 
@@ -1370,13 +1532,17 @@ def handle_list_calendars(args: dict, config: dict) -> str:
         return json.dumps({"calendars": result, "total": len(result)})
 
     except Exception as e:
-        log.error("list_calendars failed: %s\n%s", e, traceback.format_exc())
-        return json.dumps({"error": f"Failed to list calendars: {str(e)}"})
+        raise visible_failure("list_calendars", e, calendar_failure) from None
 
 
 def handle_check_calendar(args: dict, config: dict) -> str:
     """Get upcoming calendar events via CalDAV."""
-    days_ahead = args.get("days_ahead", 7)
+    try:
+        days_ahead = int(args.get("days_ahead") or 7)
+    except (TypeError, ValueError):
+        raise ToolFailure(
+            "invalid_arguments", "days_ahead must be a whole number of days."
+        ) from None
     calendar_name = args.get("calendar_name")
 
     caldav_url = config.get("CALDAV_URL", DEFAULT_CALDAV_URL)
@@ -1403,9 +1569,10 @@ def handle_check_calendar(args: dict, config: dict) -> str:
 
         # Filter by calendar name if specified
         if calendar_name:
-            calendars = [c for c in calendars if c.name and calendar_name.lower() in c.name.lower()]
+            available = [c.name for c in calendars if c.name]
+            calendars = [c for c in calendars if c.name and str(calendar_name).lower() in c.name.lower()]
             if not calendars:
-                return json.dumps({"error": f"Calendar '{calendar_name}' not found"})
+                raise unknown_calendar(calendar_name, available)
 
         now = datetime.now(timezone.utc)
         end = now + timedelta(days=days_ahead)
@@ -1485,8 +1652,31 @@ def handle_check_calendar(args: dict, config: dict) -> str:
         return json.dumps({"events": events, "total": len(events)})
 
     except Exception as e:
-        log.error("check_calendar failed: %s\n%s", e, traceback.format_exc())
-        return json.dumps({"error": f"Failed to check calendar: {str(e)}"})
+        raise visible_failure("check_calendar", e, calendar_failure) from None
+
+
+def unknown_calendar(name: Any, available: list, from_settings: bool = False) -> ToolFailure:
+    which = (
+        f"The default calendar '{shown(name)}' set as DEFAULT_CALENDAR in the skill's settings"
+        if from_settings else f"The calendar '{shown(name)}'"
+    )
+    return ToolFailure(
+        "unknown_calendar",
+        f"{which} does not exist. Available calendars: {name_list(available)}.",
+    )
+
+
+def read_event_time(name: str, value: Any) -> datetime:
+    """The start or end of an event.  Without an offset it stays as it is:
+    a time on the wall where the user is."""
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        raise ToolFailure(
+            "invalid_date",
+            f"{name} could not be read as a date. "
+            "Use ISO 8601, for example 2026-03-15T14:00:00.",
+        ) from None
 
 
 def event_capable(cal: Any) -> bool:
@@ -1514,11 +1704,20 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
     end = args.get("end")
     location = args.get("location", "")
     description = args.get("description", "")
-    calendar_name = (args.get("calendar_name") or config.get("DEFAULT_CALENDAR") or "").strip()
+    named = str(args.get("calendar_name") or "").strip()
+    calendar_name = named or str(config.get("DEFAULT_CALENDAR") or "").strip()
     all_day = parse_flag(args.get("all_day"))
 
     if not summary or not start:
-        return json.dumps({"error": "summary and start are required."})
+        raise ToolFailure("invalid_arguments", "An event needs a summary and a start.")
+    start_value = read_event_time("start", start)
+    end_value = read_event_time("end", end) if end else None
+    if end_value is not None and (end_value.tzinfo is None) != (start_value.tzinfo is None):
+        raise ToolFailure(
+            "invalid_date",
+            "Give start and end both with a time zone offset or both without.",
+        )
+    end_before_start = ToolFailure("invalid_time_range", "The end must not be before the start.")
 
     caldav_url = config.get("CALDAV_URL", DEFAULT_CALDAV_URL)
     email_addr = config.get("EMAIL_ADDRESS", "")
@@ -1540,18 +1739,19 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
                  len(calendars), [c.name for c in calendars])
 
         if not calendars:
-            return json.dumps({"error": "No calendars found"})
+            raise ToolFailure("no_calendars", "This iCloud account has no calendars.")
 
         if not calendar_name:
             # No calendar named and no default set up: only when there is
             # no choice to make is one picked.
             candidates = [c for c in calendars if c.name and event_capable(c)]
             if len(candidates) != 1:
-                return json.dumps({
-                    "error": "No calendar was named and no default calendar is set up. "
-                             "Pass calendar_name, or set DEFAULT_CALENDAR in the skill's settings. "
-                             f"Available calendars: {[c.name for c in candidates]}"
-                })
+                raise ToolFailure(
+                    "calendar_required",
+                    "No calendar was named and no default calendar is set up. "
+                    "Pass calendar_name, or set DEFAULT_CALENDAR in the skill's settings. "
+                    f"Available calendars: {name_list([c.name for c in candidates])}.",
+                )
             calendar_name = candidates[0].name
 
         # Select target calendar
@@ -1571,9 +1771,9 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
                      "using partial match '%s'", calendar_name, partial[0].name)
             target_cal = partial[0]
         else:
-            available = [c.name for c in calendars]
-            return json.dumps({"error": f"Calendar '{calendar_name}' not found. "
-                                         f"Available calendars: {available}"})
+            raise unknown_calendar(
+                calendar_name, [c.name for c in calendars if c.name], from_settings=not named
+            )
 
         log.info("create_calendar_event: target calendar=%s url=%s",
                  target_cal.name, target_cal.url)
@@ -1589,27 +1789,20 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
 
         if all_day:
             # User-facing end date is inclusive; iCalendar DTEND is exclusive.
-            start_date = all_day_date(datetime.fromisoformat(start.replace("Z", "+00:00")))
+            start_date = all_day_date(start_value)
             # Without an end it is that one day.
-            end_date_inclusive = (
-                all_day_date(datetime.fromisoformat(end.replace("Z", "+00:00"))) if end else start_date
-            )
+            end_date_inclusive = all_day_date(end_value) if end_value else start_date
             if end_date_inclusive < start_date:
-                return json.dumps({"error": "For all-day events, end date must be on or after start date"})
+                raise end_before_start
             end_date_exclusive = end_date_inclusive + timedelta(days=1)
             event.add("dtstart", start_date)
             event.add("dtend", end_date_exclusive)
         else:
-            start_dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
+            start_dt = start_value
             # Without an end it lasts an hour.
-            end_dt = (
-                datetime.fromisoformat(end.replace("Z", "+00:00")) if end
-                else start_dt + timedelta(hours=1)
-            )
-            if (end_dt.tzinfo is None) != (start_dt.tzinfo is None):
-                return json.dumps({"error": "Give start and end both with a time zone offset or both without"})
+            end_dt = end_value if end_value else start_dt + timedelta(hours=1)
             if end_dt < start_dt:
-                return json.dumps({"error": "End datetime must be on or after start datetime"})
+                raise end_before_start
             # Keep naive datetimes as floating local times to avoid UTC shifts.
             event.add("dtstart", start_dt)
             event.add("dtend", end_dt)
@@ -1650,7 +1843,8 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
                           getattr(resp, 'text', getattr(resp, 'raw', '')))
             log.error("create_calendar_event: save_event failed for calendar=%s: %s\n%s",
                       target_cal.name, err_detail, traceback.format_exc())
-            return json.dumps({"error": f"Failed to save event to '{target_cal.name}': {err_detail}"})
+            failure = calendar_failure(save_err)
+            raise (failure or internal_failure("create_calendar_event")) from None
 
         log.info("create_calendar_event: success")
         return json.dumps({
@@ -1663,8 +1857,7 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
         })
 
     except Exception as e:
-        log.error("create_calendar_event failed: %s\n%s", e, traceback.format_exc())
-        return json.dumps({"error": f"Failed to create event: {str(e)}"})
+        raise visible_failure("create_calendar_event", e, calendar_failure) from None
 
 
 # ── gRPC Servicer ────────────────────────────────────────────────────────────
@@ -1810,11 +2003,18 @@ class PimCapabilityServicer(capability_pb2_grpc.CapabilityServicer):
         try:
             args = json.loads(request.args_json) if request.args_json else {}
             config = json.loads(request.config_json) if request.config_json else {}
-        except json.JSONDecodeError:
-            yield capability_pb2.InvokeChunk(error="watch_inbox: arguments could not be read", done=True)
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+            yield capability_pb2.InvokeChunk(
+                error=ToolFailure(
+                    "invalid_arguments", "The tool arguments are not valid JSON."
+                ).response_message(),
+                done=True,
+            )
             return
         if not isinstance(args, dict):
             args = {}
+        if not isinstance(config, dict):
+            config = {}
 
         # Set when the caller cancels the call, or this server shuts down.
         stop = threading.Event()
@@ -1829,10 +2029,8 @@ class PimCapabilityServicer(capability_pb2_grpc.CapabilityServicer):
                     data=json.dumps(chunk).encode("utf-8"), done=False
                 )
         except Exception as e:
-            log.error("watch_inbox failed: %s\n%s", e, traceback.format_exc())
-            yield capability_pb2.InvokeChunk(
-                error=f"watch_inbox failed: {type(e).__name__}", done=True
-            )
+            failure = visible_failure("watch_inbox", e, mail_failure)
+            yield capability_pb2.InvokeChunk(error=failure.response_message(), done=True)
         finally:
             with self._listeners_lock:
                 self._listeners.discard(stop)

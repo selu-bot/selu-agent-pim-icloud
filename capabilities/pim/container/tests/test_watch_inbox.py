@@ -240,13 +240,15 @@ class Endings(ListenerTest):
         self.fake.refuse_login = True
         listening = self.listen()
         self.assertTrue(listening.ended())
-        self.assertIsInstance(listening.error, server.imaplib.IMAP4.error)
+        self.assertIsInstance(listening.error, server.ToolFailure)
+        self.assertEqual(listening.error.code, "authentication_failed")
         self.assertTrue(self.wait_until(lambda: self.fake.open_connections() == 0))
 
     def test_missing_credentials_are_an_error_not_a_connection(self):
         listening = Listening(config={})
         self.assertTrue(listening.ended())
-        self.assertIsInstance(listening.error, ValueError)
+        self.assertIsInstance(listening.error, server.ToolFailure)
+        self.assertEqual(listening.error.code, "missing_credentials")
         self.assertEqual(self.fake.logins, 0)
 
     def test_a_quiet_mailbox_still_says_it_is_alive(self):
@@ -428,12 +430,15 @@ class OverGrpc(ListenerTest):
         self.assertEqual(list(call), [])
         self.assertTrue(self.wait_until(lambda: self.fake.logouts == 1))
 
-    def test_a_mailbox_that_cannot_be_reached_is_reported_as_an_error_chunk(self):
+    def test_a_refused_login_is_reported_as_an_error_chunk(self):
         self.fake.refuse_login = True
         chunks = list(self.stub.StreamInvoke(self.request()))
         self.assertEqual(len(chunks), 1)
         self.assertTrue(chunks[0].done)
-        self.assertIn("watch_inbox failed", chunks[0].error)
+        self.assertEqual(
+            chunks[0].error,
+            "authentication_failed: iCloud rejected the email address or app-specific password.",
+        )
         # The password is nowhere in what goes back.
         self.assertNotIn(CONFIG["APP_PASSWORD"], chunks[0].error)
 

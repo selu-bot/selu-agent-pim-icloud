@@ -143,9 +143,11 @@ class CreateEvent(CalendarTest):
     def test_without_a_name_or_a_default_nothing_is_guessed(self):
         home, work = FakeCalendar("Home"), FakeCalendar("Work")
         self.use(home, work)
-        result = self.create(summary="Review", start="2026-12-18T14:00:00Z")
-        self.assertIn("DEFAULT_CALENDAR", result["error"])
-        self.assertIn("Home", result["error"])
+        with self.assertRaises(server.ToolFailure) as raised:
+            self.create(summary="Review", start="2026-12-18T14:00:00Z")
+        self.assertEqual(raised.exception.code, "calendar_required")
+        self.assertIn("DEFAULT_CALENDAR", raised.exception.public_message)
+        self.assertIn("Home", raised.exception.public_message)
         self.assertEqual(home.saved + work.saved, [])
 
     def test_a_single_calendar_needs_no_default_and_a_reminders_list_is_not_one(self):
@@ -199,12 +201,21 @@ class CreateEvent(CalendarTest):
 
     def test_what_is_still_required_is_said_plainly(self):
         self.use(FakeCalendar("Home"))
-        self.assertIn("required", self.create(start="2026-05-04T07:00:00Z")["error"])
-        self.assertIn("required", self.create(summary="x")["error"])
-        mixed = self.create(summary="x", start="2026-05-04T07:00:00Z", end="2026-05-04T09:00:00")
-        self.assertIn("error", mixed)
-        unknown = self.create(summary="x", start="2026-05-04T07:00:00Z", calendar_name="Nope")
-        self.assertIn("not found", unknown["error"])
+        def code(**args):
+            with self.assertRaises(server.ToolFailure) as raised:
+                self.create(**args)
+            return raised.exception.code
+
+        self.assertEqual(code(start="2026-05-04T07:00:00Z"), "invalid_arguments")
+        self.assertEqual(code(summary="x"), "invalid_arguments")
+        self.assertEqual(
+            code(summary="x", start="2026-05-04T07:00:00Z", end="2026-05-04T09:00:00"),
+            "invalid_date",
+        )
+        self.assertEqual(
+            code(summary="x", start="2026-05-04T07:00:00Z", calendar_name="Nope"),
+            "unknown_calendar",
+        )
 
 
 if __name__ == "__main__":
