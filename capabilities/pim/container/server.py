@@ -1153,9 +1153,9 @@ class InboxWatch:
         uids = [int(record["uid"]) for record in parse_fetch(data) if record["uid"]]
         return max(uids, default=0)
 
-    def uids_after(self, last_uid: int, unseen_only: bool = False) -> list[int]:
+    def uids_after(self, last_uid: int) -> list[int]:
         """The UIDs above `last_uid`, in ascending order."""
-        criteria = f"UID {last_uid + 1}:*" + (" UNSEEN" if unseen_only else "")
+        criteria = f"UID {last_uid + 1}:*"
         status, data = self._conn.uid("SEARCH", None, criteria)
         if status != "OK":
             raise imaplib.IMAP4.abort("search failed")
@@ -1274,8 +1274,8 @@ def watch_inbox_chunks(
 ) -> Iterator[dict]:
     """Report mail as it arrives: yields `{"items": [...], "cursor": "..."}`.
 
-    The first chunk comes at once.  With a cursor it holds the unread mail
-    that arrived since; without one it is empty and reporting starts with
+    The first chunk comes at once.  With a cursor it holds the mail that
+    arrived since, read or not; without one it is empty and reporting starts with
     what arrives from now on.  Every chunk carries the position reached, so
     a caller that hands the last one back misses nothing.  Ends when
     `stopped()` says so; raises when the mailbox cannot be reached twice in
@@ -1283,7 +1283,6 @@ def watch_inbox_chunks(
     """
     folder = args.get("folder") or "INBOX"
     validity, last_uid = parse_listen_cursor(args.get("cursor"))
-    catch_up = last_uid is not None
     first = True
     failures = 0
     last_sent = time.monotonic()
@@ -1298,24 +1297,9 @@ def watch_inbox_chunks(
                 # Nothing to go on from (or the folder was rebuilt and its
                 # numbers mean something else now): start here.
                 validity, last_uid = watch.uid_validity, watch.uid_next - 1
-                catch_up = False
             while not stopped():
                 uids = watch.uids_after(last_uid)
-                if catch_up and uids:
-                    # After a pause only what is still unread is news; the
-                    # position moves past everything that is there now.
-                    upto = uids[-1]
-                    unread = [uid for uid in watch.uids_after(last_uid, unseen_only=True) if uid <= upto]
-                    sent = False
-                    for batch in batches(unread, LISTEN_CHUNK_ITEMS):
-                        items = watch.fetch(batch)
-                        last_uid = batch[-1]
-                        yield {"items": items, "cursor": f"{validity}:{last_uid}"}
-                        sent = True
-                    last_uid = upto
-                    if not sent or unread[-1] != upto:
-                        yield {"items": [], "cursor": f"{validity}:{last_uid}"}
-                elif uids:
+                if uids:
                     for batch in batches(uids, LISTEN_CHUNK_ITEMS):
                         items = watch.fetch(batch)
                         last_uid = batch[-1]
@@ -1327,7 +1311,6 @@ def watch_inbox_chunks(
                     last_sent = time.monotonic()
                 if uids:
                     last_sent = time.monotonic()
-                catch_up = False
                 first = False
                 watch.wait(IDLE_REFRESH_SECONDS, stopped)
         except (imaplib.IMAP4.abort, OSError, EOFError) as e:

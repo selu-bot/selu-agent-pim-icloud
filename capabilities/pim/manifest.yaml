@@ -136,8 +136,8 @@ tools:
       Stays open and reports every new email in the inbox the moment it
       arrives. This is how Selu itself keeps an eye on the inbox; in a
       conversation use check_email instead. Called without a stream it
-      returns once, with the unread emails that arrived since the given
-      cursor.
+      returns once, with the emails that arrived since the given cursor,
+      read or not.
     input_schema:
       type: object
       properties:

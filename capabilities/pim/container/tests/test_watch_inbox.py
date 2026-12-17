@@ -165,12 +165,14 @@ class Restarts(ListenerTest):
 
         again = self.listen(cursor=cursor)
         chunk = again.next()
-        # Unread mail since the position; not the one already reported, and
-        # not the one the user has read (the watcher would not bring it either).
-        self.assertEqual(subjects(chunk), ["While nobody listened"])
-        self.assertEqual(again.next(), {"items": [], "cursor": "77:3"})
+        # Everything since the position, read or not - as the watcher
+        # brings it; not the one already reported.
+        self.assertEqual(
+            subjects(chunk), ["While nobody listened", "Read on the phone meanwhile"]
+        )
+        self.assertEqual(chunk["cursor"], "77:3")
         self.assertTrue(again.quiet())
-        # What was read meanwhile does not turn up as new later either.
+        # Neither turns up a second time later.
         self.assertTrue(self.fake.idling.wait(5))
         self.mailbox.add("After the restart")
         self.assertEqual(subjects(again.next()), ["After the restart"])
