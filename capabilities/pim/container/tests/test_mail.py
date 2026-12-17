@@ -142,7 +142,7 @@ class CheckEmailSince(MailTest):
         seen: list[str] = []
         since = "2026-12-17T11:00:00Z"
         for _ in range(10):
-            result = self.check(unseen_only=True, limit=3, since_date=since, oldest_first=True)
+            result = self.check(limit=3, since_date=since, oldest_first=True)
             self.assertLessEqual(result["total"], 3)
             seen.extend(item["message_id"] for item in result["emails"])
             if result["newest_date"] == since:
@@ -153,8 +153,19 @@ class CheckEmailSince(MailTest):
         self.assertEqual(len(set(seen)), 7, "every mail was returned at least once")
         # A mail that arrives later is the next thing returned.
         self.mailbox.add("Mail 7", received=NOON + timedelta(minutes=30))
-        result = self.check(unseen_only=True, limit=3, since_date=since, oldest_first=True)
+        result = self.check(limit=3, since_date=since, oldest_first=True)
         self.assertIn("Mail 7", [item["subject"] for item in result["emails"]])
+
+    def test_a_mail_read_elsewhere_before_the_next_look_is_still_returned(self):
+        """The watcher does not ask for unread mail only: a mail read on
+        the phone in between is still something Selu hears about."""
+        self.mailbox.add("Read on the phone", received=NOON + timedelta(minutes=5), seen=True)
+        self.mailbox.add("Unread", received=NOON + timedelta(minutes=6))
+        result = self.check(limit=50, since_date="2026-12-17T12:00:00Z", oldest_first=True)
+        self.assertEqual(
+            sorted(item["subject"] for item in result["emails"]),
+            ["Read on the phone", "Unread"],
+        )
 
     def test_without_oldest_first_the_newest_are_kept(self):
         for minute in range(5):

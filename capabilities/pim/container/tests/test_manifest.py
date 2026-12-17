@@ -122,6 +122,9 @@ class Declaration(unittest.TestCase):
         self.assertFalse(KIND["may_interrupt"])
         watcher = BLOCK["watchers"][0]
         self.assertEqual((watcher["id"], watcher["tool"], watcher["emits"]), ("inbox", "check_email", "message"))
+        # Read or not: core takes the first look as the starting point,
+        # and a mail read elsewhere in between is still news.
+        self.assertNotIn("unseen_only", watcher["args"])
         self.assertEqual(BLOCK["context"][0]["concept"], "event")
         self.assertEqual([serve["verb"] for serve in BLOCK["serves"]], ["event.create"])
 

@@ -299,7 +299,6 @@ proactivity:
       tool: check_email
       args:
         folder: "INBOX"
-        unseen_only: true
         limit: 50
         since_date: "{{cursor.since}}"
         oldest_first: true
