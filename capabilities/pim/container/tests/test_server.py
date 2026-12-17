@@ -224,6 +224,16 @@ class SendEmailTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.code, "invalid_reply_message_id")
 
+    def test_reply_takes_the_message_id_of_a_check_email_item(self):
+        # check_email items carry the id without angle brackets.
+        args = dict(self.args)
+        args["reply_to_message_id"] = "original@example.com"
+
+        self.send(args)
+
+        self.assertEqual(FakeSmtp.last.message["In-Reply-To"], "<original@example.com>")
+        self.assertEqual(FakeSmtp.last.message["References"], "<original@example.com>")
+
     def test_sent_mailbox_falls_back_when_server_has_no_special_use_flag(self):
         self.imap.connection.list_data = [b'(\\HasNoChildren) "/" "Archive"']
 

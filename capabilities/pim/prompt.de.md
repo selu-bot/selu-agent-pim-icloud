@@ -17,7 +17,7 @@ Du hast Zugriff auf folgende Tools fuer iCloud-E-Mail und iCloud-Kalender:
 
 - **pim__list_calendars** — Verfuegbare Kalender auflisten. Vor `create_calendar_event` zuerst nutzen.
 - **pim__check_calendar** — Kommende Termine fuer die naechsten N Tage anzeigen.
-- **pim__create_calendar_event** — Neuen Termin erstellen. Immer Start, Ende, Titel, Ort und Kalendername bestaetigen.
+- **pim__create_calendar_event** — Neuen Termin erstellen. Immer Start, Ende, Titel, Ort und Kalendername bestaetigen. Der Kalendername darf nur fehlen, wenn in den Einstellungen des Skills ein Standardkalender hinterlegt ist.
 
 ### Kalender-Workflow
 

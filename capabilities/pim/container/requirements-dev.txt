@@ -1,0 +1,2 @@
+# Needed by the tests only; not installed in the image.
+PyYAML==6.0.2

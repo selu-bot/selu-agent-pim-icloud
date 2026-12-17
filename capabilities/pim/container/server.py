@@ -8,12 +8,14 @@ interface.
 
 import concurrent.futures
 import email
+import email.message
 import email.header
 import email.mime.application
 import email.mime.multipart
 import email.mime.text
 import email.policy
 import email.utils
+import hashlib
 import imaplib
 import json
 import logging
@@ -26,7 +28,7 @@ import sys
 import threading
 import traceback
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 from uuid import uuid4
 
 import grpc
@@ -72,7 +74,15 @@ class ToolFailure(Exception):
     def response_message(self) -> str:
         return f"{self.code}: {self.public_message}"
 
+# IMAP calls get longer than SMTP: a large folder can take a while to answer.
+IMAP_TIMEOUT_SECONDS = 60
+
 # ── IMAP connection manager ──────────────────────────────────────────────────
+
+
+def open_imap(server: str, port: int) -> imaplib.IMAP4:
+    """Open a connection to the IMAP server (not logged in yet)."""
+    return imaplib.IMAP4_SSL(server, port, timeout=IMAP_TIMEOUT_SECONDS)
 
 
 class ImapManager:
@@ -105,7 +115,7 @@ class ImapManager:
     def _connect(self) -> imaplib.IMAP4_SSL:
         """Create a fresh IMAP connection."""
         log.info("IMAP: connecting to %s:%d as %s", self._server, self._port, self._email)
-        conn = imaplib.IMAP4_SSL(self._server, self._port)
+        conn = open_imap(self._server, self._port)
         conn.login(self._email, self._password)
         log.info("IMAP: connected")
         return conn
@@ -340,20 +350,198 @@ def get_attachments(msg: email.message.Message) -> list[dict]:
     return attachments
 
 
-def email_summary(uid: str, msg: email.message.Message) -> dict:
-    """Build a concise email summary dict."""
+def parse_iso_datetime(value: Any) -> Optional[datetime]:
+    """Parse an ISO 8601 date/time argument.  Without an offset it is UTC."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def utc_iso(dt: datetime) -> str:
+    """A point in time as UTC, e.g. 2026-03-01T09:30:00Z."""
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def unfold(raw: Any) -> str:
+    """A header value on one line."""
+    return " ".join(str(raw or "").split())
+
+
+_MESSAGE_ID = re.compile(r"<([^<>\s]+)>")
+
+
+def message_ids(raw: Any) -> list[str]:
+    """The message ids in a Message-ID, In-Reply-To or References header."""
+    text = unfold(raw)
+    found = _MESSAGE_ID.findall(text)
+    if found:
+        return found
+    return [text] if text and " " not in text else []
+
+
+def split_sender(msg: email.message.Message) -> tuple[str, str]:
+    """The sender as (name, address).  The name is never empty when there is
+    an address: a sender without a display name is shown by the address."""
+    name, address = email.utils.parseaddr(unfold(msg.get("From", "")))
+    name = decode_header_value(name).strip().strip('"').strip()
+    address = address.strip().lower()
+    return (name or address, address)
+
+
+def mail_importance(msg: email.message.Message) -> str:
+    """What the mail itself says about how much it matters: `low` for bulk
+    mail and automatic replies, `high` when the sender marked it urgent,
+    `normal` otherwise.  A hint for whoever reads the list, nothing more."""
+    precedence = unfold(msg.get("Precedence", "")).lower()
+    auto_submitted = unfold(msg.get("Auto-Submitted", "")).lower()
+    if (
+        msg.get("List-Unsubscribe") is not None
+        or msg.get("List-Id") is not None
+        or precedence in ("bulk", "list", "junk")
+        or auto_submitted.startswith("auto-replied")
+    ):
+        return "low"
+    if (
+        unfold(msg.get("Importance", "")).lower() == "high"
+        or unfold(msg.get("X-Priority", ""))[:1] in ("1", "2")
+        or unfold(msg.get("Priority", "")).lower() == "urgent"
+    ):
+        return "high"
+    return "normal"
+
+
+def email_summary(
+    uid: str,
+    msg: email.message.Message,
+    received_at: Optional[datetime] = None,
+) -> dict:
+    """Build a concise email summary dict.
+
+    `id` is the IMAP UID inside its folder (what get_email takes).
+    `message_id` is the mail's own id and stays the same wherever the mail
+    is moved; `thread_id` is the id of the mail that started the
+    conversation, so every mail of one conversation carries the same value.
+    """
     text_body, _ = get_email_body(msg)
     snippet = text_body[:200].strip().replace("\n", " ") if text_body else ""
     date = parse_date(msg.get("Date", ""))
+    from_name, from_address = split_sender(msg)
+    subject = decode_header_value(msg.get("Subject", ""))
 
-    return {
+    own_ids = message_ids(msg.get("Message-ID", ""))
+    if own_ids:
+        message_id = own_ids[0]
+    else:
+        # A mail without an id of its own still needs a stable one.
+        fingerprint = "|".join([from_address, unfold(msg.get("Date", "")), subject])
+        message_id = "no-id-" + hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:24]
+    thread = message_ids(msg.get("References", "")) or message_ids(msg.get("In-Reply-To", ""))
+
+    summary = {
         "id": uid,
+        "message_id": message_id,
+        "thread_id": thread[0] if thread else message_id,
         "from": decode_header_value(msg.get("From", "")),
+        "from_name": from_name,
+        "from_address": from_address,
         "to": decode_header_value(msg.get("To", "")),
-        "subject": decode_header_value(msg.get("Subject", "")),
+        "subject": subject,
         "date": date.isoformat() if date else "",
         "snippet": snippet,
+        "importance": mail_importance(msg),
     }
+    if received_at is not None:
+        summary["received_at"] = utc_iso(received_at)
+    return summary
+
+
+_FETCH_SEQ = re.compile(rb"^\s*(\d+) \(")
+_FETCH_UID = re.compile(rb"\bUID (\d+)")
+_FETCH_INTERNALDATE = re.compile(rb'INTERNALDATE "([^"]+)"')
+_FETCH_FLAGS = re.compile(rb"FLAGS \(([^)]*)\)")
+
+
+def parse_internal_date(raw: str) -> Optional[datetime]:
+    """Parse an IMAP INTERNALDATE (`17-Dec-2026 10:00:00 +0100`)."""
+    try:
+        return datetime.strptime(raw.strip(), "%d-%b-%Y %H:%M:%S %z")
+    except ValueError:
+        return None
+
+
+def parse_fetch(data: Any) -> list[dict]:
+    """Read what imaplib returns for a FETCH into one record per message:
+    `seq`, `uid`, `received_at`, `flags` (None when not sent) and `literal`
+    (the fetched bytes, None when nothing was).
+
+    imaplib returns a tuple for a message with a literal, followed by a
+    bytes item that closes it (and may carry more attributes), and a plain
+    bytes item for a message without one.
+    """
+    records: list[dict] = []
+    open_record: Optional[dict] = None
+    for item in data or []:
+        if isinstance(item, tuple) and item and isinstance(item[0], bytes):
+            open_record = {
+                "meta": item[0],
+                "literal": item[1] if len(item) > 1 and isinstance(item[1], bytes) else None,
+            }
+            records.append(open_record)
+        elif isinstance(item, bytes):
+            if open_record is not None and not _FETCH_SEQ.match(item):
+                open_record["meta"] += b" " + item
+            else:
+                records.append({"meta": item, "literal": None})
+            open_record = None
+
+    parsed = []
+    for record in records:
+        meta = record["meta"]
+        seq = _FETCH_SEQ.match(meta)
+        uid = _FETCH_UID.search(meta)
+        internal = _FETCH_INTERNALDATE.search(meta)
+        flags = _FETCH_FLAGS.search(meta)
+        parsed.append({
+            "seq": seq.group(1).decode() if seq else "",
+            "uid": uid.group(1).decode() if uid else "",
+            "received_at": parse_internal_date(internal.group(1).decode()) if internal else None,
+            "flags": flags.group(1).decode(errors="replace").split() if flags else None,
+            "literal": record["literal"],
+        })
+    return parsed
+
+
+def mail_item(record: dict) -> Optional[dict]:
+    """One fetched message (headers) as an item of an email list."""
+    if record.get("literal") is None:
+        return None
+    msg = email.message_from_bytes(record["literal"])
+    item = email_summary(record["uid"] or record["seq"], msg, record.get("received_at"))
+    if record.get("flags") is not None:
+        item["is_read"] = "\\Seen" in record["flags"]
+    return item
+
+
+def parse_flag(value: Any) -> bool:
+    """A yes/no argument.  It may arrive as text ("true")."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "yes", "1")
+    return bool(value)
+
+
+def summary_date_header(header_bytes: bytes) -> str:
+    return email.message_from_bytes(header_bytes).get("Date", "")
+
+
+def batches(values: list, size: int) -> Iterator[list]:
+    for start in range(0, len(values), size):
+        yield values[start:start + size]
 
 
 # ── Tool handlers ────────────────────────────────────────────────────────────
@@ -361,30 +549,35 @@ def email_summary(uid: str, msg: email.message.Message) -> dict:
 
 def handle_check_email(args: dict, imap: ImapManager) -> str:
     """Fetch emails from a mailbox folder."""
-    folder = args.get("folder", "INBOX")
-    limit = args.get("limit", 20)
+    folder = args.get("folder") or "INBOX"
+    try:
+        limit = max(1, int(args.get("limit") or 20))
+    except (TypeError, ValueError):
+        limit = 20
     since_date = args.get("since_date")
-    unseen_only = args.get("unseen_only", False)
+    unseen_only = parse_flag(args.get("unseen_only"))
+    oldest_first = parse_flag(args.get("oldest_first"))
 
-    log.info("check_email: folder=%s limit=%d since=%s unseen_only=%s",
-             folder, limit, since_date, unseen_only)
+    log.info("check_email: folder=%s limit=%d since=%s unseen_only=%s oldest_first=%s",
+             folder, limit, since_date, unseen_only, oldest_first)
 
     try:
-        def _run(conn: imaplib.IMAP4_SSL) -> str:
+        def _run(conn: imaplib.IMAP4) -> str:
             status, _ = conn.select(folder, readonly=True)
             if status != "OK":
                 return json.dumps({"error": f"Could not open folder '{folder}'"})
+
+            since = parse_iso_datetime(since_date)
 
             # Build IMAP search criteria
             criteria = []
             if unseen_only:
                 criteria.append("UNSEEN")
-            if since_date:
-                try:
-                    dt = datetime.fromisoformat(since_date.replace("Z", "+00:00"))
-                    criteria.append(f'SINCE {imap_date_str(dt)}')
-                except ValueError:
-                    pass
+            if since:
+                # IMAP SINCE knows days only, and counts them in the
+                # server's own time zone: ask for one day more and compare
+                # the exact time below.
+                criteria.append(f"SINCE {imap_date_str(since.astimezone(timezone.utc) - timedelta(days=1))}")
 
             search_str = " ".join(criteria) if criteria else "ALL"
             status, data = conn.search(None, search_str)
@@ -393,63 +586,67 @@ def handle_check_email(args: dict, imap: ImapManager) -> str:
             if data[0] is None:
                 raise imaplib.IMAP4.abort("search returned None data")
 
-            msg_ids = data[0].split()
-            if not msg_ids:
-                return json.dumps({"emails": [], "total": 0})
+            msg_ids = [mid.decode() for mid in data[0].split()]
 
-            # Take the most recent emails (last N)
-            msg_ids = msg_ids[-limit:]
+            if since and msg_ids:
+                # When each mail arrived, to compare with the exact time
+                # before anything is cut off by `limit`.
+                arrived: dict[str, Optional[datetime]] = {}
+                for batch in batches(msg_ids, 200):
+                    status, dates = conn.fetch(",".join(batch), "(UID INTERNALDATE)")
+                    if status != "OK":
+                        continue
+                    for record in parse_fetch(dates):
+                        arrived[record["seq"]] = record["received_at"]
+                # A mail whose arrival time cannot be read stays in; its
+                # Date header is compared below.
+                msg_ids = [
+                    mid for mid in msg_ids
+                    if arrived.get(mid) is None or arrived[mid] >= since
+                ]
+
+            if not msg_ids:
+                return json.dumps({"emails": [], "total": 0, "newest_date": None})
+
+            # Too many: keep the most recent ones, or - for a caller that
+            # goes through the mailbox step by step - the oldest.
+            msg_ids = msg_ids[:limit] if (oldest_first and since) else msg_ids[-limit:]
             msg_ids.reverse()  # newest first
 
             emails = []
+            newest: Optional[datetime] = None
             for mid in msg_ids:
-                uid_status, uid_data = conn.fetch(mid, "(UID RFC822.HEADER FLAGS)")
-                if uid_status != "OK" or not uid_data or uid_data[0] is None:
+                status, fetched = conn.fetch(mid, "(UID INTERNALDATE RFC822.HEADER FLAGS)")
+                if status != "OK" or not fetched or fetched[0] is None:
+                    continue
+                records = parse_fetch(fetched)
+                if not records or records[0]["literal"] is None:
+                    continue
+                record = records[0]
+                if not record["uid"]:
+                    record["uid"] = mid
+                summary = mail_item(record)
+                if summary is None:
                     continue
 
-                # Extract UID
-                uid = mid.decode()
-                for item in uid_data:
-                    if isinstance(item, tuple) and b"UID" in item[0]:
-                        uid_part = item[0].decode()
-                        uid_start = uid_part.find("UID ")
-                        if uid_start >= 0:
-                            uid_str = uid_part[uid_start + 4:].split()[0].rstrip(")")
-                            uid = uid_str
-                        break
-
-                # Parse headers
-                header_data = None
-                for item in uid_data:
-                    if isinstance(item, tuple) and len(item) > 1:
-                        header_data = item[1]
-                        break
-                if header_data is None:
-                    continue
-
-                msg = email.message_from_bytes(header_data)
-                summary = email_summary(uid, msg)
-
-                # Check flags for read status
-                for item in uid_data:
-                    if isinstance(item, bytes) and b"FLAGS" in item:
-                        summary["is_read"] = b"\\Seen" in item
-                        break
-
-                # Filter by since_date more precisely (IMAP SINCE is date-only)
-                if since_date:
-                    try:
-                        filter_dt = datetime.fromisoformat(since_date.replace("Z", "+00:00"))
-                        email_dt = parse_date(msg.get("Date", ""))
-                        if email_dt and email_dt.astimezone(timezone.utc) < filter_dt:
-                            continue
-                    except ValueError:
-                        pass
+                received_at = record["received_at"]
+                if since and received_at is None:
+                    email_dt = parse_date(summary_date_header(record["literal"]))
+                    if email_dt and email_dt.tzinfo and email_dt < since:
+                        continue
+                if received_at and (newest is None or received_at > newest):
+                    newest = received_at
 
                 emails.append(summary)
 
             log.info("check_email: returning %d emails", len(emails))
-            return json.dumps({"emails": emails, "total": len(emails)})
+            return json.dumps({
+                "emails": emails,
+                "total": len(emails),
+                # When the newest of these arrived.  Passed as `since_date`
+                # next time, nothing that arrived in between is missed.
+                "newest_date": utc_iso(newest) if newest else None,
+            })
 
         return imap.run("check_email", _run)
     except Exception as e:
@@ -575,6 +772,10 @@ def handle_send_email(
         raise ToolFailure("invalid_arguments", "A message body is required.")
     if any(char in value for value in (to_addr, subject, cc or "") for char in "\r\n"):
         raise ToolFailure("invalid_arguments", "Email headers must not contain line breaks.")
+    if isinstance(reply_to_id, str) and MESSAGE_ID_PATTERN.fullmatch(f"<{reply_to_id.strip()}>"):
+        # The `message_id` of a check_email or watch_inbox item comes
+        # without the angle brackets the header is written with.
+        reply_to_id = f"<{reply_to_id.strip()}>"
     if reply_to_id and (
         not isinstance(reply_to_id, str) or not MESSAGE_ID_PATTERN.fullmatch(reply_to_id)
     ):
@@ -976,7 +1177,32 @@ def handle_check_calendar(args: dict, config: dict) -> str:
                             # Determine if all-day event
                             all_day = not isinstance(start_dt, datetime)
 
+                            uid = str(component.get("UID", "")).strip()
+                            start_text = start_dt.isoformat() if start_dt else ""
+                            if not uid:
+                                uid = "no-uid-" + hashlib.sha256(
+                                    f"{summary}|{start_text}".encode("utf-8")
+                                ).hexdigest()[:24]
+                            # One occurrence of a repeating event shares the
+                            # UID with the others: its start tells them apart.
+                            repeats = (
+                                component.get("RECURRENCE-ID") is not None
+                                or component.get("RRULE") is not None
+                            )
+                            attendees = component.get("ATTENDEE") or []
+                            if not isinstance(attendees, list):
+                                attendees = [attendees]
+
                             event_data = {
+                                "id": f"{uid}@{start_text}" if repeats else uid,
+                                "uid": uid,
+                                "status": str(component.get("STATUS", "")).strip().lower(),
+                                "attendees": [
+                                    address for address in (
+                                        str(attendee).strip().removeprefix("mailto:").removeprefix("MAILTO:").lower()
+                                        for attendee in attendees
+                                    ) if "@" in address
+                                ],
                                 "summary": summary,
                                 "start": start_dt.isoformat() if start_dt else "",
                                 "end": end_dt.isoformat() if end_dt else "",
@@ -1001,6 +1227,24 @@ def handle_check_calendar(args: dict, config: dict) -> str:
         return json.dumps({"error": f"Failed to check calendar: {str(e)}"})
 
 
+def event_capable(cal: Any) -> bool:
+    """Whether a calendar takes events (a reminders list does not)."""
+    try:
+        components = cal.get_supported_components()
+    except Exception:
+        return True
+    return not components or "VEVENT" in components
+
+
+def all_day_date(value: datetime):
+    """The day an all-day event is on.  A time given with an offset is the
+    start of that day where the user is, written in another zone: the
+    nearest midnight is the day that was meant."""
+    if value.tzinfo is None:
+        return value.date()
+    return (value.astimezone(timezone.utc) + timedelta(hours=12)).date()
+
+
 def handle_create_calendar_event(args: dict, config: dict) -> str:
     """Create a new calendar event via CalDAV."""
     summary = args.get("summary")
@@ -1008,12 +1252,11 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
     end = args.get("end")
     location = args.get("location", "")
     description = args.get("description", "")
-    calendar_name = args.get("calendar_name")
-    all_day = args.get("all_day", False)
+    calendar_name = (args.get("calendar_name") or config.get("DEFAULT_CALENDAR") or "").strip()
+    all_day = parse_flag(args.get("all_day"))
 
-    if not summary or not start or not end or not calendar_name:
-        return json.dumps({"error": "summary, start, end, and calendar_name are required. "
-                                     "Use list_calendars to discover available calendar names."})
+    if not summary or not start:
+        return json.dumps({"error": "summary and start are required."})
 
     caldav_url = config.get("CALDAV_URL", DEFAULT_CALDAV_URL)
     email_addr = config.get("EMAIL_ADDRESS", "")
@@ -1037,7 +1280,19 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
         if not calendars:
             return json.dumps({"error": "No calendars found"})
 
-        # Select target calendar (calendar_name is required)
+        if not calendar_name:
+            # No calendar named and no default set up: only when there is
+            # no choice to make is one picked.
+            candidates = [c for c in calendars if c.name and event_capable(c)]
+            if len(candidates) != 1:
+                return json.dumps({
+                    "error": "No calendar was named and no default calendar is set up. "
+                             "Pass calendar_name, or set DEFAULT_CALENDAR in the skill's settings. "
+                             f"Available calendars: {[c.name for c in candidates]}"
+                })
+            calendar_name = candidates[0].name
+
+        # Select target calendar
         # Prefer exact name match over substring match
         exact = [c for c in calendars if c.name and c.name.lower() == calendar_name.lower()]
         partial = [c for c in calendars if c.name and calendar_name.lower() in c.name.lower()
@@ -1072,8 +1327,11 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
 
         if all_day:
             # User-facing end date is inclusive; iCalendar DTEND is exclusive.
-            start_date = datetime.fromisoformat(start.replace("Z", "+00:00")).date()
-            end_date_inclusive = datetime.fromisoformat(end.replace("Z", "+00:00")).date()
+            start_date = all_day_date(datetime.fromisoformat(start.replace("Z", "+00:00")))
+            # Without an end it is that one day.
+            end_date_inclusive = (
+                all_day_date(datetime.fromisoformat(end.replace("Z", "+00:00"))) if end else start_date
+            )
             if end_date_inclusive < start_date:
                 return json.dumps({"error": "For all-day events, end date must be on or after start date"})
             end_date_exclusive = end_date_inclusive + timedelta(days=1)
@@ -1081,7 +1339,13 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
             event.add("dtend", end_date_exclusive)
         else:
             start_dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
-            end_dt = datetime.fromisoformat(end.replace("Z", "+00:00"))
+            # Without an end it lasts an hour.
+            end_dt = (
+                datetime.fromisoformat(end.replace("Z", "+00:00")) if end
+                else start_dt + timedelta(hours=1)
+            )
+            if (end_dt.tzinfo is None) != (start_dt.tzinfo is None):
+                return json.dumps({"error": "Give start and end both with a time zone offset or both without"})
             if end_dt < start_dt:
                 return json.dumps({"error": "End datetime must be on or after start datetime"})
             # Keep naive datetimes as floating local times to avoid UTC shifts.
@@ -1094,8 +1358,8 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
             event.add("description", description)
 
         event.add("dtstamp", datetime.now(timezone.utc))
-        import uuid as _uuid
-        event.add("uid", str(_uuid.uuid4()))
+        event_uid = str(uuid4())
+        event.add("uid", event_uid)
 
         cal.add_component(event)
 
@@ -1129,6 +1393,7 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
         log.info("create_calendar_event: success")
         return json.dumps({
             "ok": True,
+            "uid": event_uid,
             "summary": summary,
             "start": start,
             "end": end,

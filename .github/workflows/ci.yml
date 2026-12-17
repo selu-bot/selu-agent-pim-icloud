@@ -22,7 +22,7 @@ jobs:
       - name: Install dependencies
         working-directory: capabilities/pim/container
         run: |
-          python -m pip install --disable-pip-version-check -r requirements.txt -r requirements-build.txt
+          python -m pip install --disable-pip-version-check -r requirements.txt -r requirements-build.txt -r requirements-dev.txt
           python -m grpc_tools.protoc \
             --proto_path=. \
             --python_out=. \
@@ -31,4 +31,4 @@ jobs:
 
       - name: Run offline tests
         working-directory: capabilities/pim/container
-        run: python -m unittest discover -s tests -v
+        run: python -m unittest discover -s tests -t . -v

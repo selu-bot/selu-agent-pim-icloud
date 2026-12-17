@@ -7,7 +7,8 @@ tools:
     description: >
       Check for emails in a mailbox folder. Returns a list of email summaries
       including sender, subject, date, and a short preview. Use the since_date
-      parameter to only fetch emails newer than a specific time.
+      parameter to only fetch emails that arrived after a specific time; the
+      result's newest_date is the value to pass next time.
     input_schema:
       type: object
       properties:
@@ -23,6 +24,9 @@ tools:
         unseen_only:
           type: boolean
           description: "If true, only return unread emails (default: false)"
+        oldest_first:
+          type: boolean
+          description: "With since_date: when more emails match than limit, keep the oldest instead of the newest, so that calling again with the result's newest_date misses none (default: false)"
       required: []
     risk: read
     recommended_policy: allow
@@ -65,7 +69,7 @@ tools:
           description: "CC recipients (comma-separated, optional)"
         reply_to_message_id:
           type: string
-          description: "RFC Message-ID returned by get_email when replying (sets In-Reply-To and References)"
+          description: "When replying: the message_id of the email being answered, as returned by get_email or in a check_email item (sets In-Reply-To and References)"
         reply_to_email_id:
           type: string
           description: "Deprecated alias for reply_to_message_id"
@@ -172,7 +176,7 @@ tools:
           description: "Start date/time in ISO 8601 format (e.g. 2026-03-15T14:00:00)"
         end:
           type: string
-          description: "End date/time in ISO 8601 format (e.g. 2026-03-15T15:00:00). For all-day events, this is an inclusive end date."
+          description: "End date/time in ISO 8601 format (e.g. 2026-03-15T15:00:00). For all-day events, this is an inclusive end date. Without it the event lasts one hour, or one day if all-day."
         location:
           type: string
           description: "Event location (optional)"
@@ -181,15 +185,13 @@ tools:
           description: "Event description/notes (optional)"
         calendar_name:
           type: string
-          description: "Which calendar to add the event to (use list_calendars to discover available names)"
+          description: "Which calendar to add the event to (use list_calendars to discover available names). Without it the default calendar from the skill's settings is used."
         all_day:
           type: boolean
           description: "If true, create an all-day event (ignore time portion; start/end are interpreted as dates and end is inclusive)"
       required:
         - summary
         - start
-        - end
-        - calendar_name
     risk: write
     recommended_policy: ask
 
@@ -224,9 +226,96 @@ credentials:
     scope: system
     required: false
     description: "CalDAV server URL (default: https://caldav.icloud.com)"
+  - name: DEFAULT_CALENDAR
+    scope: user
+    required: false
+    description: "Name of the calendar new events go to when none is named (for example Home). Without it, events can only be added on request when you have a single calendar."
 
 resources:
   max_memory_mb: 256
   max_cpu_fraction: 0.5
   max_cpu_seconds: 60
   pids_limit: 64
+
+# What this skill lets Selu notice and do on its own (the provider contract).
+# Servers from before the contract ignore this block and the `risk` lines
+# above; the tools work there as they always did.
+proactivity:
+  contract: 1
+  label: { en: "iCloud mail and calendar", de: "iCloud-Mail und -Kalender" }
+
+  signals:
+    - kind: message
+      label: { en: "New email", de: "Neue E-Mail" }
+      seen_in: { en: "an email", de: "einer E-Mail" }
+      description: >
+        A new email in the user's iCloud inbox. Personal mail from people the
+        user knows, and answers to something the user is waiting for, matter.
+        Newsletters, advertising and automatic notifications rarely do; the
+        skill marks mailing-list mail and automatic replies as low. The item
+        holds sender, subject and date only: read the whole mail with the
+        detail tool before judging what it asks for.
+      importance: normal
+      urgency: today
+      sensitivity: private
+      may_interrupt: false
+      coalesce_s: 0
+      item:
+        id: "$.message_id"
+        title: "{{from_name}}: {{subject}}"
+        occurred_at: "$.date"
+        people:
+          - { path: "$.from_address", type: email, name: "$.from_name", role: sender }
+        topic: ["$.subject"]
+        refs: ["$.thread_id"]
+        hints: { importance: "$.importance" }
+      detail:
+        tool: get_email
+        args: { email_id: "{{id}}" }
+
+  watchers:
+    - id: inbox
+      label: { en: "Your iCloud inbox", de: "Dein iCloud-Posteingang" }
+      tool: check_email
+      args:
+        folder: "INBOX"
+        unseen_only: true
+        limit: 50
+        since_date: "{{cursor.since}}"
+        oldest_first: true
+      items: "$.emails"
+      emits: message
+      cursor: { since: "$.newest_date" }
+      min_interval_s: 120
+      max_interval_s: 1800
+
+  context:
+    - id: calendar
+      label: { en: "Your iCloud calendar", de: "Dein iCloud-Kalender" }
+      concept: event
+      tool: check_calendar
+      args: { days_ahead: 14 }
+      items: "$.events"
+      map:
+        id: "$.id"
+        title: "$.summary"
+        starts_at: "$.start"
+        ends_at: "$.end"
+        all_day: "$.all_day"
+        location: "$.location"
+        status: "$.status"
+        people:
+          - { path: "$.attendees[*]", type: email }
+      min_interval_s: 900
+      max_interval_s: 3600
+
+  serves:
+    - verb: event.create
+      tool: create_calendar_event
+      # No calendar is named here: the event goes to DEFAULT_CALENDAR.
+      args:
+        summary: "{{title}}"
+        start: "{{starts_at}}"
+        end: "{{ends_at}}"
+        location: "{{location}}"
+        all_day: "{{all_day}}"

@@ -22,7 +22,7 @@ You have access to the following tools for managing iCloud email and calendar:
 
 - **pim__check_calendar** — Get upcoming calendar events. Shows events for the next N days.
 
-- **pim__create_calendar_event** — Create a new calendar event. Requires a `calendar_name` (use `list_calendars` to discover valid names). ALWAYS confirm the exact start and end values, title, location, and calendar with the user before creating. For all-day events, treat end date as inclusive.
+- **pim__create_calendar_event** — Create a new calendar event. Pass a `calendar_name` (use `list_calendars` to discover valid names); only when the user has set a default calendar in the skill's settings may it be left out. ALWAYS confirm the exact start and end values, title, location, and calendar with the user before creating. For all-day events, treat end date as inclusive.
 
 ### Calendar Event Workflow
 

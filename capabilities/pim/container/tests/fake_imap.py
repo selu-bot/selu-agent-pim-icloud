@@ -1,0 +1,282 @@
+"""A small IMAP server that lives inside the test process.
+
+It speaks just enough IMAP for the mail tools: LOGIN, EXAMINE, SEARCH,
+FETCH (headers), IDLE, NOOP and LOGOUT, over a plain local socket.  The
+tests point the capability at it, so the real imaplib code runs and no
+real mailbox is ever touched.
+"""
+
+import select
+import socket
+import threading
+from datetime import datetime, timezone
+from typing import Callable, Optional
+
+
+def header(
+    subject: str,
+    sender: str = "Anna Roofer <anna@roofer.example>",
+    message_id: Optional[str] = "<m1@roofer.example>",
+    date: str = "Thu, 17 Dec 2026 10:00:00 +0100",
+    extra: str = "",
+) -> bytes:
+    lines = [f"From: {sender}", "To: me@icloud.example", f"Subject: {subject}", f"Date: {date}"]
+    if message_id:
+        lines.append(f"Message-ID: {message_id}")
+    if extra:
+        lines.append(extra)
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+
+
+class Mailbox:
+    """One folder and what is in it."""
+
+    def __init__(self, uid_validity: int = 77) -> None:
+        self.uid_validity = uid_validity
+        self.messages: list[dict] = []
+        self.next_uid = 1
+        self.lock = threading.Lock()
+        self.listeners: list[Callable[[], None]] = []
+
+    def add(
+        self,
+        subject: str,
+        received: datetime = datetime(2026, 12, 17, 9, 0, 0, tzinfo=timezone.utc),
+        seen: bool = False,
+        **fields,
+    ) -> int:
+        """Deliver a mail.  Connections that are idling are told."""
+        with self.lock:
+            uid = self.next_uid
+            self.next_uid += 1
+            fields.setdefault("message_id", f"<m{uid}@roofer.example>")
+            self.messages.append({
+                "uid": uid,
+                "received": received,
+                "flags": {"\\Seen"} if seen else set(),
+                "header": header(subject, **fields),
+            })
+            listeners = list(self.listeners)
+        for tell in listeners:
+            tell()
+        return uid
+
+
+class FakeImapServer:
+    def __init__(
+        self,
+        mailbox: Mailbox,
+        idle: bool = True,
+        send_uidnext: bool = True,
+        flags_after_literal: bool = False,
+        tls=None,
+    ) -> None:
+        # An ssl.SSLContext: connections are encrypted, as the real ones are.
+        self.tls = tls
+        self.mailbox = mailbox
+        self.idle = idle
+        self.send_uidnext = send_uidnext
+        self.flags_after_literal = flags_after_literal
+        self.refuse_login = False
+        # Called once, the moment a connection starts to idle, before the
+        # server answers: lets a test deliver a mail right in that gap.
+        self.on_idle_start: Optional[Callable[[], None]] = None
+        self.commands: list[str] = []
+        self.logins = 0
+        self.logouts = 0
+        self.idling = threading.Event()
+        self._connections: list[socket.socket] = []
+        self._closed = False
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen(8)
+        self.port = self._listener.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    # ── for the tests ────────────────────────────────────────────────────
+
+    def drop_connections(self) -> None:
+        """Cut every open connection, as a network or the server would."""
+        for connection in list(self._connections):
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            connection.close()
+        self._connections.clear()
+
+    def open_connections(self) -> int:
+        return len(self._connections)
+
+    def close(self) -> None:
+        self._closed = True
+        self.drop_connections()
+        try:
+            # Wakes the thread that waits for connections.
+            self._listener.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self._listener.close()
+
+    # ── the server ───────────────────────────────────────────────────────
+
+    def _accept(self) -> None:
+        while not self._closed:
+            try:
+                connection, _ = self._listener.accept()
+            except OSError:
+                return
+            if self._closed:
+                connection.close()
+                return
+            if self.tls is not None:
+                try:
+                    connection = self.tls.wrap_socket(connection, server_side=True)
+                except OSError:
+                    connection.close()
+                    continue
+            self._connections.append(connection)
+            threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
+
+    def _serve(self, connection: socket.socket) -> None:
+        reader = connection.makefile("rb")
+        send = connection.sendall
+        try:
+            send(b"* OK fake IMAP ready\r\n")
+            while True:
+                line = reader.readline()
+                if not line:
+                    return
+                tag, _, rest = line.decode().strip().partition(" ")
+                command, _, arguments = rest.partition(" ")
+                command = command.upper()
+                by_uid = command == "UID"
+                if by_uid:
+                    command, _, arguments = arguments.partition(" ")
+                    command = command.upper()
+                self.commands.append(("UID " if by_uid else "") + command)
+
+                if command == "CAPABILITY":
+                    send(b"* CAPABILITY IMAP4rev1" + (b" IDLE" if self.idle else b"") + b"\r\n")
+                elif command == "LOGIN":
+                    if self.refuse_login:
+                        send(f"{tag} NO [AUTHENTICATIONFAILED] wrong password\r\n".encode())
+                        continue
+                    self.logins += 1
+                elif command in ("EXAMINE", "SELECT"):
+                    with self.mailbox.lock:
+                        count, next_uid = len(self.mailbox.messages), self.mailbox.next_uid
+                    send(f"* FLAGS (\\Seen)\r\n* {count} EXISTS\r\n* 0 RECENT\r\n".encode())
+                    send(f"* OK [UIDVALIDITY {self.mailbox.uid_validity}] valid\r\n".encode())
+                    if self.send_uidnext:
+                        send(f"* OK [UIDNEXT {next_uid}] next\r\n".encode())
+                elif command == "SEARCH":
+                    found = self._search(arguments, by_uid)
+                    send(("* SEARCH" + "".join(f" {number}" for number in found) + "\r\n").encode())
+                elif command == "FETCH":
+                    if not self._fetch(send, arguments, by_uid):
+                        send(f"{tag} NO nothing to fetch\r\n".encode())
+                        continue
+                elif command == "IDLE":
+                    if not self.idle:
+                        send(f"{tag} BAD IDLE is not supported\r\n".encode())
+                        continue
+                    self._idle(connection, reader)
+                elif command == "LOGOUT":
+                    self.logouts += 1
+                    send(f"* BYE bye\r\n{tag} OK done\r\n".encode())
+                    return
+                send(f"{tag} OK done\r\n".encode())
+        except OSError:
+            return
+        finally:
+            if connection in self._connections:
+                self._connections.remove(connection)
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+    def _search(self, criteria: str, by_uid: bool) -> list[int]:
+        words = criteria.split()
+        unseen = "UNSEEN" in words
+        since = None
+        if "SINCE" in words:
+            since = datetime.strptime(words[words.index("SINCE") + 1], "%d-%b-%Y").date()
+        above = None
+        if "UID" in words:
+            above = int(words[words.index("UID") + 1].split(":")[0])
+        with self.mailbox.lock:
+            messages = list(self.mailbox.messages)
+        found = []
+        for seq, message in enumerate(messages, start=1):
+            if unseen and "\\Seen" in message["flags"]:
+                continue
+            if since and message["received"].date() < since:
+                continue
+            if above is not None and message["uid"] < above and message is not messages[-1]:
+                # `n:*` reaches the highest message even when it is below n.
+                continue
+            found.append(message["uid"] if by_uid else seq)
+        return found
+
+    def _fetch(self, send, arguments: str, by_uid: bool) -> bool:
+        wanted, _, items = arguments.partition(" ")
+        with self.mailbox.lock:
+            messages = list(self.mailbox.messages)
+        if not messages:
+            return False
+        if wanted == "*":
+            numbers = {messages[-1]["uid"] if by_uid else len(messages)}
+        else:
+            numbers = {int(number) for number in wanted.split(",")}
+        with_header = "RFC822.HEADER" in items
+        for seq, message in enumerate(messages, start=1):
+            if (message["uid"] if by_uid else seq) not in numbers:
+                continue
+            received = message["received"].strftime("%d-%b-%Y %H:%M:%S %z")
+            flags = "FLAGS (" + " ".join(sorted(message["flags"])) + ")"
+            line = f'* {seq} FETCH (UID {message["uid"]} INTERNALDATE "{received}"'
+            if not with_header:
+                send((line + ")\r\n").encode())
+            elif self.flags_after_literal:
+                send((line + " RFC822.HEADER {%d}\r\n" % len(message["header"])).encode())
+                send(message["header"] + f" {flags})\r\n".encode())
+            else:
+                send((line + f" {flags}" + " RFC822.HEADER {%d}\r\n" % len(message["header"])).encode())
+                send(message["header"] + b")\r\n")
+        return True
+
+    def _idle(self, connection: socket.socket, reader) -> None:
+        told = threading.Event()
+        with self.mailbox.lock:
+            self.mailbox.listeners.append(told.set)
+        try:
+            if self.on_idle_start is not None:
+                # A mail that arrives in this very moment is announced in
+                # the same breath as the answer to IDLE.
+                hook, self.on_idle_start = self.on_idle_start, None
+                hook()
+                told.clear()
+                connection.sendall(
+                    f"+ idling\r\n* {len(self.mailbox.messages)} EXISTS\r\n".encode()
+                )
+            else:
+                connection.sendall(b"+ idling\r\n")
+            self.idling.set()
+            while True:
+                if told.is_set():
+                    told.clear()
+                    connection.sendall(f"* {len(self.mailbox.messages)} EXISTS\r\n".encode())
+                pending = getattr(connection, "pending", lambda: 0)()
+                readable, _, _ = select.select([connection], [], [], 0 if pending else 0.01)
+                if readable or pending:
+                    line = reader.readline()
+                    if not line:
+                        raise OSError("closed")
+                    if line.strip().upper() == b"DONE":
+                        return
+        finally:
+            self.idling.clear()
+            with self.mailbox.lock:
+                self.mailbox.listeners.remove(told.set)
