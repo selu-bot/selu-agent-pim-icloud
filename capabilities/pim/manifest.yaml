@@ -131,6 +131,26 @@ tools:
     risk: read
     recommended_policy: allow
 
+  - name: watch_inbox
+    description: >
+      Stays open and reports every new email in the inbox the moment it
+      arrives. This is how Selu itself keeps an eye on the inbox; in a
+      conversation use check_email instead. Called without a stream it
+      returns once, with the unread emails that arrived since the given
+      cursor.
+    input_schema:
+      type: object
+      properties:
+        folder:
+          type: string
+          description: "Mailbox folder to watch (default: INBOX)"
+        cursor:
+          type: string
+          description: "The cursor of the last result, to go on from there. Without it only emails that arrive from now on are reported."
+      required: []
+    risk: read
+    recommended_policy: allow
+
   - name: list_calendars
     description: >
       List all available calendars. Returns each calendar's name and URL.
@@ -288,6 +308,16 @@ proactivity:
       cursor: { since: "$.newest_date" }
       min_interval_s: 120
       max_interval_s: 1800
+
+  listeners:
+    - id: inbox_live
+      label: { en: "Your iCloud inbox, as it happens", de: "Dein iCloud-Posteingang, sofort" }
+      tool: watch_inbox
+      args: { folder: "INBOX", cursor: "{{cursor.position}}" }
+      items: "$.items"
+      emits: message
+      cursor: { position: "$.cursor" }
+      instead_of: inbox
 
   context:
     - id: calendar

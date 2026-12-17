@@ -16,6 +16,8 @@ You have access to the following tools for managing iCloud email and calendar:
 
 - **pim__search_emails** — Search emails by various criteria (sender, subject, text, date range). Useful for finding specific conversations or messages.
 
+- **pim__watch_inbox** — Not for conversations. Selu itself uses it to be told about new mail the moment it arrives. To look at the inbox, use `pim__check_email`.
+
 ## Calendar Tools
 
 - **pim__list_calendars** — List all available calendars with their names. Call this first when the user wants to create an event so you can present the calendar choices and pass the correct name.

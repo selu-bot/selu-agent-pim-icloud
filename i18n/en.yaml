@@ -18,6 +18,9 @@ capabilities:
       search_emails:
         display_name: Search emails
         description: Search emails by sender, subject, text, date range, and folder.
+      watch_inbox:
+        display_name: Watch inbox
+        description: Reports new emails the moment they arrive, so Selu can keep an eye on your inbox.
       list_calendars:
         display_name: List calendars
         description: List available calendars and their names.

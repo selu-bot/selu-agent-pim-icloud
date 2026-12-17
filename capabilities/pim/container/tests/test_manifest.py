@@ -59,6 +59,7 @@ class RiskClasses(unittest.TestCase):
         "get_email": "read",
         "send_email": "external",
         "search_emails": "read",
+        "watch_inbox": "read",
         "list_calendars": "read",
         "check_calendar": "read",
         "create_calendar_event": "write",

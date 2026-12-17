@@ -21,11 +21,13 @@ import json
 import logging
 import os
 import re
+import select
 import signal
 import smtplib
 import ssl
 import sys
 import threading
+import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator, Optional
@@ -76,6 +78,20 @@ class ToolFailure(Exception):
 
 # IMAP calls get longer than SMTP: a large folder can take a while to answer.
 IMAP_TIMEOUT_SECONDS = 60
+
+# The inbox listener (watch_inbox).  A chunk never carries more items than
+# this: the server takes a limited number per chunk and moves the cursor on.
+LISTEN_CHUNK_ITEMS = 50
+# A connection that lasted this long was fine: losing it is repaired here.
+LISTEN_HEALTHY_SECONDS = 60
+# How long one IDLE lasts before it is ended and started again.  iCloud drops
+# idle connections without saying so; a fresh IDLE and a look every few
+# minutes bounds how long that can go unnoticed.
+IDLE_REFRESH_SECONDS = 5 * 60
+# Without IDLE the mailbox is looked at this often instead.
+NO_IDLE_POLL_SECONDS = 30
+# How often a waiting listener checks whether it was told to stop.
+STOP_CHECK_SECONDS = 1.0
 
 # ── IMAP connection manager ──────────────────────────────────────────────────
 
@@ -1080,6 +1096,269 @@ def handle_search_emails(args: dict, imap: ImapManager) -> str:
         return json.dumps({"error": f"Failed to search emails: {str(e)}"})
 
 
+# ── Inbox listener ───────────────────────────────────────────────────────────
+
+
+class InboxWatch:
+    """A connection of its own that waits for new mail in one folder.
+
+    Kept apart from the shared connection of the other tools: while it waits
+    (IMAP IDLE) nothing else can be asked on it.
+    """
+
+    def __init__(self, config: dict, folder: str) -> None:
+        self._server = config.get("IMAP_SERVER", DEFAULT_IMAP_SERVER)
+        self._port = int(config.get("IMAP_PORT", str(DEFAULT_IMAP_PORT)))
+        self._email = config.get("EMAIL_ADDRESS", "")
+        self._password = config.get("APP_PASSWORD", "")
+        self._folder = folder
+        self._conn: Optional[imaplib.IMAP4] = None
+        self._idle_count = 0
+        self.can_idle = False
+        self.uid_validity = ""
+        self.uid_next = 1
+
+    def open(self) -> None:
+        if not self._email or not self._password:
+            raise ValueError("EMAIL_ADDRESS and APP_PASSWORD are required")
+        conn = open_imap(self._server, self._port)
+        self._conn = conn
+        conn.login(self._email, self._password)
+        status, _ = conn.select(self._folder, readonly=True)
+        if status != "OK":
+            raise imaplib.IMAP4.error(f"Could not open folder '{self._folder}'")
+        self.uid_validity = self._response_number("UIDVALIDITY") or "0"
+        uid_next = self._response_number("UIDNEXT")
+        self.uid_next = int(uid_next) if uid_next else self._highest_uid() + 1
+        # What the server can do is asked after login: some only say then.
+        status, capabilities = conn.capability()
+        words = b" ".join(part for part in capabilities or [] if isinstance(part, bytes))
+        self.can_idle = status == "OK" and b"IDLE" in words.upper().split()
+        log.info("watch_inbox: watching %s (idle=%s)", self._folder, self.can_idle)
+
+    def _response_number(self, code: str) -> str:
+        _, values = self._conn.response(code)
+        for value in values or []:
+            if isinstance(value, bytes) and value.strip().isdigit():
+                return value.strip().decode()
+        return ""
+
+    def _highest_uid(self) -> int:
+        try:
+            status, data = self._conn.fetch("*", "(UID)")
+        except imaplib.IMAP4.error:
+            return 0
+        if status != "OK":
+            return 0
+        uids = [int(record["uid"]) for record in parse_fetch(data) if record["uid"]]
+        return max(uids, default=0)
+
+    def uids_after(self, last_uid: int, unseen_only: bool = False) -> list[int]:
+        """The UIDs above `last_uid`, in ascending order."""
+        criteria = f"UID {last_uid + 1}:*" + (" UNSEEN" if unseen_only else "")
+        status, data = self._conn.uid("SEARCH", None, criteria)
+        if status != "OK":
+            raise imaplib.IMAP4.abort("search failed")
+        found = data[0].split() if data and data[0] else []
+        # `n:*` always includes the highest UID, even when it is below n.
+        return sorted(uid for uid in (int(raw) for raw in found) if uid > last_uid)
+
+    def fetch(self, uids: list[int]) -> list[dict]:
+        """The mails with these UIDs as list items, in ascending order."""
+        if not uids:
+            return []
+        status, data = self._conn.uid(
+            "FETCH", ",".join(str(uid) for uid in uids), "(UID INTERNALDATE FLAGS RFC822.HEADER)"
+        )
+        if status != "OK":
+            raise imaplib.IMAP4.abort("fetch failed")
+        items = []
+        for record in parse_fetch(data):
+            item = mail_item(record)
+            if item is not None and record["uid"]:
+                items.append(item)
+        items.sort(key=lambda item: int(item["id"]))
+        return items
+
+    def wait(self, seconds: float, stopped: Callable[[], bool]) -> bool:
+        """Wait until something may have changed in the folder, `seconds`
+        have passed or `stopped()` says so.  True: the server said
+        something."""
+        if not self.can_idle:
+            deadline = time.monotonic() + min(seconds, NO_IDLE_POLL_SECONDS)
+            while not stopped() and time.monotonic() < deadline:
+                time.sleep(min(STOP_CHECK_SECONDS, max(0.0, deadline - time.monotonic())))
+            if not stopped():
+                self._conn.noop()
+            return False
+
+        conn = self._conn
+        self._idle_count += 1
+        tag = b"SELUIDLE%d" % self._idle_count
+        conn.send(tag + b" IDLE\r\n")
+        changed = False
+        while True:
+            line = conn.readline()
+            if not line:
+                raise imaplib.IMAP4.abort("connection closed while starting IDLE")
+            if line.startswith(b"+"):
+                break
+            if line.startswith(tag + b" "):
+                # The server will not wait after all: look on a timer.
+                log.warning("watch_inbox: IDLE was refused, looking every %ds", NO_IDLE_POLL_SECONDS)
+                self.can_idle = False
+                return changed
+            # Something the server had to say before it started waiting.
+            changed = True
+        deadline = time.monotonic() + seconds
+        try:
+            while not changed and not stopped() and time.monotonic() < deadline:
+                changed = self._said_something(
+                    min(STOP_CHECK_SECONDS, max(0.0, deadline - time.monotonic()))
+                )
+        finally:
+            # End the IDLE and read up to its completion, so the connection
+            # is ready for the next command.
+            conn.send(b"DONE\r\n")
+            while True:
+                line = conn.readline()
+                if not line or line.upper().startswith(b"* BYE"):
+                    raise imaplib.IMAP4.abort("connection closed while ending IDLE")
+                if line.startswith(tag + b" "):
+                    break
+        return changed
+
+    def _said_something(self, seconds: float) -> bool:
+        """Whether the server sent anything within `seconds`."""
+        conn = self._conn
+        sock = conn.socket()
+        # Lines already read from the socket together with an earlier one.
+        previous = sock.gettimeout()
+        sock.setblocking(False)
+        try:
+            if conn.file.peek(1):
+                return True
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            pass
+        finally:
+            sock.settimeout(previous)
+        readable, _, _ = select.select([sock], [], [], seconds)
+        return bool(readable)
+
+    def close(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is None:
+            return
+        try:
+            conn.logout()
+        except Exception:
+            try:
+                conn.shutdown()
+            except Exception:
+                pass
+
+
+def parse_listen_cursor(raw: Any) -> tuple[str, Optional[int]]:
+    """A cursor of watch_inbox: `<uid validity>:<last uid reported>`."""
+    validity, _, last = str(raw or "").strip().partition(":")
+    if validity and last.isdigit():
+        return validity, int(last)
+    return "", None
+
+
+def watch_inbox_chunks(
+    args: dict,
+    config: dict,
+    stopped: Callable[[], bool],
+    watch_factory: Callable[[dict, str], InboxWatch] = InboxWatch,
+) -> Iterator[dict]:
+    """Report mail as it arrives: yields `{"items": [...], "cursor": "..."}`.
+
+    The first chunk comes at once.  With a cursor it holds the unread mail
+    that arrived since; without one it is empty and reporting starts with
+    what arrives from now on.  Every chunk carries the position reached, so
+    a caller that hands the last one back misses nothing.  Ends when
+    `stopped()` says so; raises when the mailbox cannot be reached twice in
+    a row.
+    """
+    folder = args.get("folder") or "INBOX"
+    validity, last_uid = parse_listen_cursor(args.get("cursor"))
+    catch_up = last_uid is not None
+    first = True
+    failures = 0
+    last_sent = time.monotonic()
+
+    while not stopped():
+        watch = watch_factory(config, folder)
+        opened_at: Optional[float] = None
+        try:
+            watch.open()
+            opened_at = time.monotonic()
+            if last_uid is None or watch.uid_validity != validity:
+                # Nothing to go on from (or the folder was rebuilt and its
+                # numbers mean something else now): start here.
+                validity, last_uid = watch.uid_validity, watch.uid_next - 1
+                catch_up = False
+            while not stopped():
+                uids = watch.uids_after(last_uid)
+                if catch_up and uids:
+                    # After a pause only what is still unread is news; the
+                    # position moves past everything that is there now.
+                    upto = uids[-1]
+                    unread = [uid for uid in watch.uids_after(last_uid, unseen_only=True) if uid <= upto]
+                    sent = False
+                    for batch in batches(unread, LISTEN_CHUNK_ITEMS):
+                        items = watch.fetch(batch)
+                        last_uid = batch[-1]
+                        yield {"items": items, "cursor": f"{validity}:{last_uid}"}
+                        sent = True
+                    last_uid = upto
+                    if not sent or unread[-1] != upto:
+                        yield {"items": [], "cursor": f"{validity}:{last_uid}"}
+                elif uids:
+                    for batch in batches(uids, LISTEN_CHUNK_ITEMS):
+                        items = watch.fetch(batch)
+                        last_uid = batch[-1]
+                        yield {"items": items, "cursor": f"{validity}:{last_uid}"}
+                elif first or time.monotonic() - last_sent >= IDLE_REFRESH_SECONDS:
+                    # Nothing new: say so now and then, so the caller knows
+                    # the stream is open and alive.
+                    yield {"items": [], "cursor": f"{validity}:{last_uid}"}
+                    last_sent = time.monotonic()
+                if uids:
+                    last_sent = time.monotonic()
+                catch_up = False
+                first = False
+                watch.wait(IDLE_REFRESH_SECONDS, stopped)
+        except (imaplib.IMAP4.abort, OSError, EOFError) as e:
+            # Connections that wait are dropped now and then: that is
+            # normal and is repaired here.  Twice in quick succession is
+            # for the caller, who tries again later.
+            if opened_at is not None and time.monotonic() - opened_at >= LISTEN_HEALTHY_SECONDS:
+                failures = 0
+            failures += 1
+            if failures > 1:
+                raise
+            log.warning("watch_inbox: connection lost (%s), reconnecting", e)
+            deadline = time.monotonic() + 1.0
+            while not stopped() and time.monotonic() < deadline:
+                time.sleep(0.1)
+        finally:
+            watch.close()
+
+
+def handle_watch_inbox_once(args: dict, config: dict) -> str:
+    """watch_inbox called without a stream: the first chunk only."""
+    chunks = watch_inbox_chunks(args, config, lambda: False)
+    try:
+        return json.dumps(next(chunks))
+    except Exception as e:
+        log.error("watch_inbox failed: %s\n%s", e, traceback.format_exc())
+        return json.dumps({"error": f"Failed to watch the inbox: {str(e)}"})
+    finally:
+        chunks.close()
+
+
 def handle_list_calendars(args: dict, config: dict) -> str:
     """List available CalDAV calendars with their names and URLs."""
     caldav_url = config.get("CALDAV_URL", DEFAULT_CALDAV_URL)
@@ -1414,6 +1693,8 @@ class PimCapabilityServicer(capability_pb2_grpc.CapabilityServicer):
     def __init__(self) -> None:
         self._input_artifacts: dict[str, dict] = {}
         self._artifact_lock = threading.Lock()
+        self._listeners: set[threading.Event] = set()
+        self._listeners_lock = threading.Lock()
 
     def Healthcheck(self, request, context):
         return capability_pb2.HealthResponse(ready=True)
@@ -1485,6 +1766,9 @@ class PimCapabilityServicer(capability_pb2_grpc.CapabilityServicer):
                     )
                 elif tool_name == "search_emails":
                     result = handle_search_emails(args, imap)
+                elif tool_name == "watch_inbox":
+                    # Called without a stream it answers once and returns.
+                    result = handle_watch_inbox_once(args, config)
                 elif tool_name == "list_calendars":
                     result = handle_list_calendars(args, config)
                 elif tool_name == "check_calendar":
@@ -1527,12 +1811,55 @@ class PimCapabilityServicer(capability_pb2_grpc.CapabilityServicer):
             )
 
     def StreamInvoke(self, request, context):
-        """Wrap Invoke as a single-chunk stream (PIM tools are synchronous)."""
+        """watch_inbox stays open and sends a chunk whenever mail arrives;
+        every other tool answers with a single chunk."""
+        if request.tool_name == "watch_inbox":
+            yield from self._watch_inbox(request, context)
+            return
         response = self.Invoke(request, context)
         if response.error:
             yield capability_pb2.InvokeChunk(error=response.error, done=True)
         else:
             yield capability_pb2.InvokeChunk(data=response.result_json, done=True)
+
+    def _watch_inbox(self, request, context):
+        """Hold the call open until the caller lets go of it."""
+        try:
+            args = json.loads(request.args_json) if request.args_json else {}
+            config = json.loads(request.config_json) if request.config_json else {}
+        except json.JSONDecodeError:
+            yield capability_pb2.InvokeChunk(error="watch_inbox: arguments could not be read", done=True)
+            return
+        if not isinstance(args, dict):
+            args = {}
+
+        # Set when the caller cancels the call, or this server shuts down.
+        stop = threading.Event()
+        if not context.add_callback(stop.set):
+            return
+        with self._listeners_lock:
+            self._listeners.add(stop)
+        log.info("watch_inbox: stream opened")
+        try:
+            for chunk in watch_inbox_chunks(args, config, stop.is_set):
+                yield capability_pb2.InvokeChunk(
+                    data=json.dumps(chunk).encode("utf-8"), done=False
+                )
+        except Exception as e:
+            log.error("watch_inbox failed: %s\n%s", e, traceback.format_exc())
+            yield capability_pb2.InvokeChunk(
+                error=f"watch_inbox failed: {type(e).__name__}", done=True
+            )
+        finally:
+            with self._listeners_lock:
+                self._listeners.discard(stop)
+            log.info("watch_inbox: stream closed")
+
+    def stop_listeners(self) -> None:
+        """End every open watch_inbox stream."""
+        with self._listeners_lock:
+            for stop in list(self._listeners):
+                stop.set()
 
     def UploadInputArtifact(self, request_iterator, context):
         data = bytearray()
@@ -1577,7 +1904,8 @@ class PimCapabilityServicer(capability_pb2_grpc.CapabilityServicer):
 
 def serve() -> None:
     port = os.environ.get("PORT", "50051")
-    server = grpc.server(concurrent.futures.ThreadPoolExecutor(max_workers=4))
+    # An open watch_inbox stream holds one worker for as long as it is open.
+    server = grpc.server(concurrent.futures.ThreadPoolExecutor(max_workers=8))
     servicer = PimCapabilityServicer()
     capability_pb2_grpc.add_CapabilityServicer_to_server(servicer, server)
     server.add_insecure_port(f"[::]:{port}")
@@ -1590,6 +1918,7 @@ def serve() -> None:
     def shutdown(signum, frame):
         print(f"Received signal {signum}, shutting down...", flush=True)
         stop_event.set()
+        servicer.stop_listeners()
         server.stop(grace=5)
 
     signal.signal(signal.SIGTERM, shutdown)

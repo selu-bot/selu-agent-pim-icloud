@@ -12,6 +12,7 @@ Du hast Zugriff auf folgende Tools fuer iCloud-E-Mail und iCloud-Kalender:
   bedeutet, dass iCloud SMTP die Nachricht angenommen hat, nicht dass sie beim Empfaenger angekommen ist.
   Bei `partial` oder `unknown` den Status erklaeren und nie ohne neue explizite Freigabe erneut senden.
 - **pim__search_emails** — E-Mails nach Absender, Betreff, Text und Zeitraum suchen.
+- **pim__watch_inbox** — Nicht fuer Gespraeche. Selu nutzt es selbst, um neue E-Mails sofort mitzubekommen. Fuer einen Blick in den Posteingang `pim__check_email` nutzen.
 
 ## Kalender-Tools
 

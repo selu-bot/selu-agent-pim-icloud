@@ -18,6 +18,9 @@ capabilities:
       search_emails:
         display_name: E-Mails suchen
         description: Suche E-Mails nach Absender, Betreff, Text, Zeitraum und Ordner.
+      watch_inbox:
+        display_name: Posteingang beobachten
+        description: Meldet neue E-Mails, sobald sie eintreffen, damit Selu deinen Posteingang im Blick behält.
       list_calendars:
         display_name: Kalender auflisten
         description: Liste verfügbare Kalender und ihre Namen auf.
