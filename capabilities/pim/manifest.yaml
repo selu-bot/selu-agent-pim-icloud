@@ -24,6 +24,7 @@ tools:
           type: boolean
           description: "If true, only return unread emails (default: false)"
       required: []
+    risk: read
     recommended_policy: allow
 
   - name: get_email
@@ -39,6 +40,7 @@ tools:
           description: "The email ID (from check_email or search_emails results)"
       required:
         - email_id
+    risk: read
     recommended_policy: allow
 
   - name: send_email
@@ -90,6 +92,7 @@ tools:
         - to
         - subject
         - body
+    risk: external
     recommended_policy: ask
 
   - name: search_emails
@@ -121,6 +124,7 @@ tools:
           type: integer
           description: "Maximum results (default: 20)"
       required: []
+    risk: read
     recommended_policy: allow
 
   - name: list_calendars
@@ -132,6 +136,7 @@ tools:
       type: object
       properties: {}
       required: []
+    risk: read
     recommended_policy: allow
 
   - name: check_calendar
@@ -148,6 +153,7 @@ tools:
           type: string
           description: "Specific calendar name to check (default: all calendars)"
       required: []
+    risk: read
     recommended_policy: allow
 
   - name: create_calendar_event
@@ -184,6 +190,7 @@ tools:
         - start
         - end
         - calendar_name
+    risk: write
     recommended_policy: ask
 
 network:
