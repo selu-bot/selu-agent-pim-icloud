@@ -701,14 +701,61 @@ def parse_fetch(data: Any) -> list[dict]:
 
 
 def mail_item(record: dict) -> Optional[dict]:
-    """One fetched message (headers) as an item of an email list."""
-    if record.get("literal") is None:
+    """One fetched message (headers) as an item of an email list.  Without
+    a UID there is no item: its id is what get_email is called with, and
+    the sequence number would open another mail there."""
+    if record.get("literal") is None or not record.get("uid"):
         return None
     msg = email.message_from_bytes(record["literal"])
-    item = email_summary(record["uid"] or record["seq"], msg, record.get("received_at"))
+    item = email_summary(record["uid"], msg, record.get("received_at"))
     if record.get("flags") is not None:
         item["is_read"] = "\\Seen" in record["flags"]
     return item
+
+
+def search_uids(conn: imaplib.IMAP4, criteria: str, tool: str) -> list[str]:
+    """The UIDs of the mails in the selected folder that match, ascending.
+
+    Mails are only ever addressed by UID.  A sequence number is a mail's
+    place in the folder and belongs to another mail once one before it is
+    deleted, so none is asked for, kept or handed out.
+    """
+    status, data = conn.uid("SEARCH", None, criteria)
+    if status != "OK":
+        log.error("%s: search failed: %s", tool, data)
+        raise internal_failure(tool)
+    if not data or data[0] is None:
+        raise imaplib.IMAP4.abort("search returned None data")
+    return [raw.decode() for raw in sorted(data[0].split(), key=int)]
+
+
+def fetch_by_uid(conn: imaplib.IMAP4, uids: list[str], items: str, tool: str) -> Optional[dict[str, dict]]:
+    """UID FETCH: the answers by the UID each one names itself; None when
+    the server refuses.
+
+    An answer counts for a mail only when it carries that mail's UID.  One
+    without a UID, or about a mail that was not asked for, is dropped (and
+    logged when it carries a mail): what it holds cannot be told to be the
+    mail that was asked for.  `items` must ask for UID.
+    """
+    status, data = conn.uid("FETCH", ",".join(uids), items)
+    if status != "OK":
+        log.warning("%s: fetch of UID %s refused: %s", tool, ",".join(uids), data)
+        return None
+    wanted = set(uids)
+    found: dict[str, dict] = {}
+    for record in parse_fetch(data):
+        uid = record["uid"]
+        if uid not in wanted:
+            if record["literal"] is not None:
+                log.warning(
+                    "%s: asked for UID %s, dropped an answer %s",
+                    tool, ",".join(uids), f"for UID {uid}" if uid else "without a UID",
+                )
+            continue
+        if uid not in found or found[uid]["literal"] is None:
+            found[uid] = record
+    return found
 
 
 def parse_flag(value: Any) -> bool:
@@ -760,25 +807,16 @@ def handle_check_email(args: dict, imap: ImapManager) -> str:
                 criteria.append(f"SINCE {imap_date_str(since.astimezone(timezone.utc) - timedelta(days=1))}")
 
             search_str = " ".join(criteria) if criteria else "ALL"
-            status, data = conn.search(None, search_str)
-            if status != "OK":
-                log.error("check_email: search failed: %s", data)
-                raise internal_failure("check_email")
-            if data[0] is None:
-                raise imaplib.IMAP4.abort("search returned None data")
-
-            msg_ids = [mid.decode() for mid in data[0].split()]
+            msg_ids = search_uids(conn, search_str, "check_email")
 
             if since and msg_ids:
                 # When each mail arrived, to compare with the exact time
                 # before anything is cut off by `limit`.
                 arrived: dict[str, Optional[datetime]] = {}
                 for batch in batches(msg_ids, 200):
-                    status, dates = conn.fetch(",".join(batch), "(UID INTERNALDATE)")
-                    if status != "OK":
-                        continue
-                    for record in parse_fetch(dates):
-                        arrived[record["seq"]] = record["received_at"]
+                    dates = fetch_by_uid(conn, batch, "(UID INTERNALDATE)", "check_email")
+                    for uid, record in (dates or {}).items():
+                        arrived[uid] = record["received_at"]
                 # A mail whose arrival time cannot be read stays in; its
                 # Date header is compared below.
                 msg_ids = [
@@ -797,15 +835,12 @@ def handle_check_email(args: dict, imap: ImapManager) -> str:
             emails = []
             newest: Optional[datetime] = None
             for mid in msg_ids:
-                status, fetched = conn.fetch(mid, "(UID INTERNALDATE RFC822.HEADER FLAGS)")
-                if status != "OK" or not fetched or fetched[0] is None:
+                fetched = fetch_by_uid(
+                    conn, [mid], "(UID INTERNALDATE RFC822.HEADER FLAGS)", "check_email"
+                )
+                record = (fetched or {}).get(mid)
+                if record is None:
                     continue
-                records = parse_fetch(fetched)
-                if not records or records[0]["literal"] is None:
-                    continue
-                record = records[0]
-                if not record["uid"]:
-                    record["uid"] = mid
                 summary = mail_item(record)
                 if summary is None:
                     continue
@@ -846,72 +881,38 @@ def handle_get_email(args: dict, imap: ImapManager) -> str:
     )
     if not email_id.isdigit():
         raise not_found
+    # The UID as the server writes it, to compare with what it answers.
+    email_id = str(int(email_id))
 
     log.info("get_email: id=%s", email_id)
 
     try:
         def _run(conn: imaplib.IMAP4_SSL) -> str:
-            conn.select("INBOX", readonly=True)
+            open_folder(conn, "INBOX", "get_email")
 
-            def extract_raw_email(fetch_data: list) -> Optional[bytes]:
-                """Handle both tuple-based and bytes-only IMAP FETCH payload shapes."""
-                for i, item in enumerate(fetch_data):
-                    if isinstance(item, tuple) and len(item) > 1 and isinstance(item[1], bytes):
-                        return item[1]
-                    if isinstance(item, bytes):
-                        has_literal_marker = (
-                            b"RFC822" in item
-                            or b"BODY[]" in item
-                            or b"BODY[TEXT]" in item
-                            or b"BODY.PEEK[]" in item
-                        )
-                        if has_literal_marker and b"{" in item and i + 1 < len(fetch_data):
-                            next_item = fetch_data[i + 1]
-                            if isinstance(next_item, bytes):
-                                return next_item
-                return None
-
-            fetch_attempts = [
-                ("uid_fetch_rfc822", lambda: conn.uid("FETCH", email_id, "(RFC822)")),
-                ("uid_fetch_body_peek", lambda: conn.uid("FETCH", email_id, "(BODY.PEEK[])")),
-            ]
-
+            # The mail is asked for by UID, in the two ways servers hand out
+            # a whole mail.  An answer is taken only when it names this UID
+            # itself (see fetch_by_uid).  There is no fetch by sequence
+            # number: nothing it returns could be more surely this mail.
             raw_email = None
-            last_data = None
-            exists = True
-            for attempt_name, fetch_fn in fetch_attempts:
-                status, data = fetch_fn()
-                last_data = data
-                if status != "OK" or not data or data[0] is None:
+            answered = False
+            for what in ("RFC822", "BODY.PEEK[]"):
+                fetched = fetch_by_uid(conn, [email_id], f"(UID {what})", "get_email")
+                record = (fetched or {}).get(email_id)
+                if record is None:
                     continue
-                raw_email = extract_raw_email(data)
-                if raw_email is not None:
+                answered = True
+                if record["literal"] is not None:
+                    raw_email = record["literal"]
                     break
-                log.warning(
-                    "get_email: %s returned unparseable structure for id=%s",
-                    attempt_name,
-                    email_id,
-                )
+                log.warning("get_email: no mail in the answer to %s for id=%s", what, email_id)
 
             if raw_email is None:
-                # Fallback: resolve UID -> message sequence number, then FETCH by sequence.
-                seq_status, seq_data = conn.uid("SEARCH", None, f"UID {email_id}")
-                if seq_status == "OK" and not (seq_data and seq_data[0] and seq_data[0].split()):
-                    exists = False
-                if seq_status == "OK" and seq_data and seq_data[0]:
-                    seq_ids = seq_data[0].split()
-                    if seq_ids:
-                        seq = seq_ids[-1]
-                        status, data = conn.fetch(seq, "(RFC822)")
-                        last_data = data
-                        if status == "OK" and data and data[0] is not None:
-                            raw_email = extract_raw_email(data)
-
-            if raw_email is None and not exists:
-                raise not_found
-            if raw_email is None:
-                log.error("get_email: unexpected IMAP response structure for id=%s: %s",
-                          email_id, [(type(item).__name__, item[:100] if isinstance(item, bytes) else item) for item in (last_data or [])])
+                # Not there, or there and not readable?  The server is asked
+                # whether a mail with this UID exists, and nothing is fetched.
+                if not answered and email_id not in search_uids(conn, f"UID {email_id}", "get_email"):
+                    raise not_found
+                log.error("get_email: the mail with id=%s is there but could not be read", email_id)
                 raise internal_failure("get_email")
 
             msg = email.message_from_bytes(raw_email)
@@ -1213,14 +1214,7 @@ def handle_search_emails(args: dict, imap: ImapManager) -> str:
                 criteria.append(f'BEFORE {imap_date_str(before)}')
 
             search_str = " ".join(criteria) if criteria else "ALL"
-            status, data = conn.search(None, search_str)
-            if status != "OK":
-                log.error("search_emails: search failed: %s", data)
-                raise internal_failure("search_emails")
-            if data[0] is None:
-                raise imaplib.IMAP4.abort("search returned None data")
-
-            msg_ids = data[0].split()
+            msg_ids = search_uids(conn, search_str, "search_emails")
             if not msg_ids:
                 return json.dumps({"emails": [], "total": 0})
 
@@ -1229,30 +1223,12 @@ def handle_search_emails(args: dict, imap: ImapManager) -> str:
 
             emails = []
             for mid in msg_ids:
-                uid_status, uid_data = conn.fetch(mid, "(UID RFC822.HEADER)")
-                if uid_status != "OK" or not uid_data or uid_data[0] is None:
+                fetched = fetch_by_uid(conn, [mid], "(UID RFC822.HEADER)", "search_emails")
+                record = (fetched or {}).get(mid)
+                if record is None or record["literal"] is None:
                     continue
-
-                uid = mid.decode()
-                for item in uid_data:
-                    if isinstance(item, tuple) and b"UID" in item[0]:
-                        uid_part = item[0].decode()
-                        uid_start = uid_part.find("UID ")
-                        if uid_start >= 0:
-                            uid_str = uid_part[uid_start + 4:].split()[0].rstrip(")")
-                            uid = uid_str
-                        break
-
-                header_data = None
-                for item in uid_data:
-                    if isinstance(item, tuple) and len(item) > 1:
-                        header_data = item[1]
-                        break
-                if header_data is None:
-                    continue
-
-                msg = email.message_from_bytes(header_data)
-                emails.append(email_summary(uid, msg))
+                msg = email.message_from_bytes(record["literal"])
+                emails.append(email_summary(mid, msg))
 
             return json.dumps({"emails": emails, "total": len(emails)})
 
@@ -1308,7 +1284,7 @@ class InboxWatch:
 
     def _highest_uid(self) -> int:
         try:
-            status, data = self._conn.fetch("*", "(UID)")
+            status, data = self._conn.uid("FETCH", "*", "(UID)")
         except imaplib.IMAP4.error:
             return 0
         if status != "OK":
@@ -1330,15 +1306,16 @@ class InboxWatch:
         """The mails with these UIDs as list items, in ascending order."""
         if not uids:
             return []
-        status, data = self._conn.uid(
-            "FETCH", ",".join(str(uid) for uid in uids), "(UID INTERNALDATE FLAGS RFC822.HEADER)"
+        fetched = fetch_by_uid(
+            self._conn, [str(uid) for uid in uids],
+            "(UID INTERNALDATE FLAGS RFC822.HEADER)", "watch_inbox",
         )
-        if status != "OK":
+        if fetched is None:
             raise imaplib.IMAP4.abort("fetch failed")
         items = []
-        for record in parse_fetch(data):
+        for record in fetched.values():
             item = mail_item(record)
-            if item is not None and record["uid"]:
+            if item is not None:
                 items.append(item)
         items.sort(key=lambda item: int(item["id"]))
         return items

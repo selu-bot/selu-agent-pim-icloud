@@ -1,7 +1,9 @@
 """A small IMAP server that lives inside the test process.
 
 It speaks just enough IMAP for the mail tools: LOGIN, LIST, EXAMINE, SEARCH,
-FETCH (headers), IDLE, NOOP and LOGOUT, over a plain local socket.  The
+FETCH (headers and whole mails), IDLE, NOOP and LOGOUT, over a plain local
+socket.  A mail keeps its UID for good; its sequence number is its place in
+the folder and moves up when a mail before it is removed.  The
 tests point the capability at it, so the real imaplib code runs and no
 real mailbox is ever touched.
 """
@@ -50,16 +52,24 @@ class Mailbox:
             uid = self.next_uid
             self.next_uid += 1
             fields.setdefault("message_id", f"<m{uid}@roofer.example>")
+            body = fields.pop("body", f"Text of {subject}")
             self.messages.append({
                 "uid": uid,
                 "received": received,
                 "flags": {"\\Seen"} if seen else set(),
                 "header": header(subject, **fields),
+                "body": (body + "\r\n").encode("utf-8"),
             })
             listeners = list(self.listeners)
         for tell in listeners:
             tell()
         return uid
+
+    def remove(self, uid: int) -> None:
+        """Delete a mail for good.  The ones after it move up one place:
+        their sequence numbers change, their UIDs do not."""
+        with self.lock:
+            self.messages = [message for message in self.messages if message["uid"] != uid]
 
 
 class FakeImapServer:
@@ -78,6 +88,15 @@ class FakeImapServer:
         self.send_uidnext = send_uidnext
         self.flags_after_literal = flags_after_literal
         self.refuse_login = False
+        # Ways a server can answer a FETCH that the capability must cope with:
+        # a whole mail asked for by UID comes back without its text,
+        self.unreadable_uid_bodies = False
+        # the UID stands after the mail instead of before it,
+        self.uid_after_literal = False
+        # the UID is not in the answer at all,
+        self.omit_uid = False
+        # or the answer is about another mail (the one with this UID).
+        self.answer_with_uid: Optional[int] = None
         # The folders the account has.  None: whatever is asked for exists.
         self.folders: Optional[list[str]] = None
         # Folders that are there and still cannot be opened.
@@ -252,20 +271,37 @@ class FakeImapServer:
         else:
             numbers = {int(number) for number in wanted.split(",")}
         with_header = "RFC822.HEADER" in items
+        with_body = not with_header and ("RFC822" in items or "BODY" in items)
         for seq, message in enumerate(messages, start=1):
             if (message["uid"] if by_uid else seq) not in numbers:
                 continue
+            if self.answer_with_uid is not None and (with_header or with_body):
+                seq, message = next(
+                    (place, other) for place, other in enumerate(messages, start=1)
+                    if other["uid"] == self.answer_with_uid
+                )
             received = message["received"].strftime("%d-%b-%Y %H:%M:%S %z")
             flags = "FLAGS (" + " ".join(sorted(message["flags"])) + ")"
-            line = f'* {seq} FETCH (UID {message["uid"]} INTERNALDATE "{received}"'
-            if not with_header:
+            uid = "" if self.omit_uid or (self.uid_after_literal and (with_header or with_body)) \
+                else f'UID {message["uid"]} '
+            uid_after = f' UID {message["uid"]}' if self.uid_after_literal and not self.omit_uid else ""
+            line = f'* {seq} FETCH ({uid}INTERNALDATE "{received}"'
+            if with_body:
+                if by_uid and self.unreadable_uid_bodies:
+                    send((line + ")\r\n").encode())
+                    continue
+                whole = message["header"] + message["body"]
+                name = "BODY[]" if "BODY" in items else "RFC822"
+                send((line + f" {name} " + "{%d}\r\n" % len(whole)).encode())
+                send(whole + f"{uid_after})\r\n".encode())
+            elif not with_header:
                 send((line + ")\r\n").encode())
             elif self.flags_after_literal:
                 send((line + " RFC822.HEADER {%d}\r\n" % len(message["header"])).encode())
-                send(message["header"] + f" {flags})\r\n".encode())
+                send(message["header"] + f" {flags}{uid_after})\r\n".encode())
             else:
                 send((line + f" {flags}" + " RFC822.HEADER {%d}\r\n" % len(message["header"])).encode())
-                send(message["header"] + b")\r\n")
+                send(message["header"] + f"{uid_after})\r\n".encode())
         return True
 
     def _idle(self, connection: socket.socket, reader) -> None:
