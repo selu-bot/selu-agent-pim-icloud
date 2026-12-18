@@ -30,6 +30,25 @@ capabilities:
       create_calendar_event:
         display_name: Kalendereintrag erstellen
         description: Erstelle nach Bestätigung einen neuen Kalendereintrag.
+    credentials:
+      EMAIL_ADDRESS:
+        label: "iCloud-E-Mail-Adresse"
+        description: "Die Adresse deines iCloud-Postfachs, zum Beispiel name@icloud.com."
+      APP_PASSWORD:
+        label: "App-spezifisches Passwort"
+        description: "Nicht dein normales Apple-Passwort: Erstelle auf account.apple.com unter „Anmelden und Sicherheit“ ein app-spezifisches Passwort und trage es hier ein."
+      IMAP_SERVER:
+        label: "Server für eingehende E-Mails"
+        description: "Der Server, von dem eingehende E-Mails gelesen werden. Für iCloud leer lassen (imap.mail.me.com)."
+      SMTP_SERVER:
+        label: "Server für ausgehende E-Mails"
+        description: "Der Server, über den E-Mails verschickt werden. Für iCloud leer lassen (smtp.mail.me.com)."
+      CALDAV_URL:
+        label: "Adresse des Kalenderservers"
+        description: "Die Adresse des Kalenderservers. Für iCloud leer lassen (https://caldav.icloud.com)."
+      DEFAULT_CALENDAR:
+        label: "Standardkalender"
+        description: "Der Name des Kalenders, in den neue Termine kommen, wenn du keinen nennst, zum Beispiel „Privat“."
 
 approval:
   tools:

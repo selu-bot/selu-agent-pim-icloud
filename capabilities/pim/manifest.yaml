@@ -230,28 +230,39 @@ filesystem: temp
 credentials:
   - name: EMAIL_ADDRESS
     scope: user
+    credential_type: text
     required: true
-    description: "Your iCloud email address (Apple ID)"
+    label: "iCloud email address"
+    description: "The address of your iCloud mailbox, for example name@icloud.com."
   - name: APP_PASSWORD
     scope: user
     required: true
-    description: "App-specific password (generate at appleid.apple.com > Sign-In and Security > App-Specific Passwords)"
+    label: "App-specific password"
+    description: "Not your usual Apple password: create an app-specific password at account.apple.com under “Sign-In and Security” and enter it here."
   - name: IMAP_SERVER
     scope: system
+    credential_type: text
     required: false
-    description: "IMAP server address (default: imap.mail.me.com)"
+    label: "Incoming mail server"
+    description: "The server incoming mail is read from. Leave empty for iCloud (imap.mail.me.com)."
   - name: SMTP_SERVER
     scope: system
+    credential_type: text
     required: false
-    description: "SMTP server address (default: smtp.mail.me.com)"
+    label: "Outgoing mail server"
+    description: "The server outgoing mail is sent through. Leave empty for iCloud (smtp.mail.me.com)."
   - name: CALDAV_URL
     scope: system
+    credential_type: text
     required: false
-    description: "CalDAV server URL (default: https://caldav.icloud.com)"
+    label: "Calendar server address"
+    description: "The address of the calendar server. Leave empty for iCloud (https://caldav.icloud.com)."
   - name: DEFAULT_CALENDAR
     scope: user
+    credential_type: text
     required: false
-    description: "Name of the calendar new events go to when none is named (for example Home). Without it, events can only be added on request when you have a single calendar."
+    label: "Default calendar"
+    description: "The name of the calendar new events go to when you name none, for example “Home”."
 
 resources:
   max_memory_mb: 256

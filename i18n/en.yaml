@@ -30,6 +30,25 @@ capabilities:
       create_calendar_event:
         display_name: Create calendar event
         description: Create a new calendar event after user confirmation.
+    credentials:
+      EMAIL_ADDRESS:
+        label: "iCloud email address"
+        description: "The address of your iCloud mailbox, for example name@icloud.com."
+      APP_PASSWORD:
+        label: "App-specific password"
+        description: "Not your usual Apple password: create an app-specific password at account.apple.com under “Sign-In and Security” and enter it here."
+      IMAP_SERVER:
+        label: "Incoming mail server"
+        description: "The server incoming mail is read from. Leave empty for iCloud (imap.mail.me.com)."
+      SMTP_SERVER:
+        label: "Outgoing mail server"
+        description: "The server outgoing mail is sent through. Leave empty for iCloud (smtp.mail.me.com)."
+      CALDAV_URL:
+        label: "Calendar server address"
+        description: "The address of the calendar server. Leave empty for iCloud (https://caldav.icloud.com)."
+      DEFAULT_CALENDAR:
+        label: "Default calendar"
+        description: "The name of the calendar new events go to when you name none, for example “Home”."
 
 approval:
   tools:
