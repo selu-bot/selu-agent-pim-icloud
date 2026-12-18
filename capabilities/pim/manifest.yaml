@@ -8,7 +8,8 @@ tools:
       Check for emails in a mailbox folder. Returns a list of email summaries
       including sender, subject, date, and a short preview. Use the since_date
       parameter to only fetch emails that arrived after a specific time; the
-      result's newest_date is the value to pass next time.
+      result's newest_date is the value to pass next time. Each item's id is
+      what get_email takes; it names the folder the email is in.
     input_schema:
       type: object
       properties:
@@ -33,15 +34,15 @@ tools:
 
   - name: get_email
     description: >
-      Read the full content of a specific email by its ID. Returns the complete
-      email including sender, recipients, subject, date, body text, and attachment
-      filenames.
+      Read the full content of a specific email by its id, in whichever folder
+      it is. Returns the complete email including sender, recipients, subject,
+      date, body text, and attachment filenames.
     input_schema:
       type: object
       properties:
         email_id:
           type: string
-          description: "The email ID (from check_email or search_emails results)"
+          description: "The id of a check_email or search_emails item, exactly as it was returned (for example INBOX:1700000000:4521). It names the folder, so no folder is passed; a bare number is not an id."
       required:
         - email_id
     risk: read
@@ -102,7 +103,8 @@ tools:
   - name: search_emails
     description: >
       Search emails using various criteria. Combines filters with AND logic.
-      Returns matching email summaries.
+      Returns matching email summaries. Each item's id is what get_email
+      takes; it names the folder the email is in.
     input_schema:
       type: object
       properties:

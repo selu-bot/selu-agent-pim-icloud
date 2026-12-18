@@ -35,7 +35,7 @@ class CheckEmailItems(MailTest):
         result = self.check()
         self.assertEqual(result["total"], 1)
         item = result["emails"][0]
-        self.assertEqual(item["id"], "1")
+        self.assertEqual(item["id"], "INBOX:77:1")
         self.assertEqual(item["message_id"], "offer-1@roofer.example")
         self.assertEqual(item["thread_id"], "ask-1@icloud.example")
         self.assertEqual(item["from_name"], "Roofer, Anna")
@@ -94,7 +94,7 @@ class CheckEmailItems(MailTest):
         unread, read = self.check()["emails"]
         self.assertTrue(read["is_read"])
         self.assertFalse(unread["is_read"])
-        self.assertEqual(read["id"], "1")
+        self.assertEqual(read["id"], "INBOX:77:1")
 
     def test_an_encoded_sender_name_is_decoded(self):
         self.mailbox.add("Hi", sender="=?utf-8?q?J=C3=BCrgen_M=C3=BCller?= <jm@x.example>")

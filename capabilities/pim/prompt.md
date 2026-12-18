@@ -6,7 +6,7 @@ You have access to the following tools for managing iCloud email and calendar:
 
 - **pim__check_email** — Fetch emails from a mailbox folder. Supports filtering by date and read status. Always check `store_get("last_email_check")` first to determine what is "new".
 
-- **pim__get_email** — Read the full content of a specific email by ID. Use this when the user wants to read an email in detail.
+- **pim__get_email** — Read the full content of a specific email by id. Use this when the user wants to read an email in detail. Pass the `id` of a `pim__check_email` or `pim__search_emails` item exactly as it was returned (for example `INBOX:1700000000:4521`): it names the folder the email is in, so emails from any folder can be read and no folder is passed. A bare number is not an id. If the email is reported as not found, list the folder again and use the id from there.
 
 - **pim__send_email** — Submit an email to iCloud SMTP. ALWAYS draft the email and show it to the user for confirmation before calling this tool. This action is irreversible.
   You can include optional attachments via `attachments[]` with `filename`, `mime_type`,

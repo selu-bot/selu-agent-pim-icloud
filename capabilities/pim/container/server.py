@@ -196,6 +196,70 @@ STOP_CHECK_SECONDS = 1.0
 # ── IMAP connection manager ──────────────────────────────────────────────────
 
 
+# ── Mail ids ─────────────────────────────────────────────────────────────────
+#
+# The id of a mail, as every mail tool hands it out and get_email takes it:
+#
+#     <folder>:<UIDVALIDITY>:<UID>        INBOX:1700000000:4521
+#                                         Sent_20Messages:1700000007:12
+#
+# A UID is a number inside one folder, and only for as long as the folder's
+# UIDVALIDITY stays what it was: the id carries all three, so it points at
+# one mail or at none.  In the folder name letters, digits and "-" stand for
+# themselves; every other character is written as "_" and two hexadecimal
+# digits for each of its UTF-8 bytes.  That leaves an id of letters, digits,
+# "-", "_" and ":" - nothing a JSON string escapes - and a name survives
+# exactly, whatever it holds.  There is one way to write an id; anything
+# else, a bare number included, is not one.
+
+_ID_PLAIN = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-")
+_ID_SHAPE = re.compile(r"([A-Za-z0-9_-]+):(0|[1-9][0-9]*):([1-9][0-9]*)", re.ASCII)
+_ID_HEX = frozenset("0123456789ABCDEF")
+
+
+def mail_id(folder: str, uid_validity: str, uid: str) -> str:
+    """The id of the mail with this UID in this folder."""
+    name = "".join(
+        char if char in _ID_PLAIN
+        else "".join(f"_{byte:02X}" for byte in char.encode("utf-8", "surrogatepass"))
+        for char in folder
+    )
+    return f"{name}:{uid_validity}:{uid}"
+
+
+def parse_mail_id(value: Any) -> tuple[str, str, str]:
+    """An id back into (folder, UIDVALIDITY, UID).  What mail_id did not
+    write is not read: a guess here would open another mail."""
+    not_an_id = ToolFailure(
+        "invalid_arguments",
+        "email_id is not the id of an email. "
+        "Pass the id of a check_email or search_emails item exactly as it was returned.",
+    )
+    text = value.strip(" ") if isinstance(value, str) else ""
+    shape = _ID_SHAPE.fullmatch(text)
+    if shape is None:
+        raise not_an_id
+    name, uid_validity, uid = shape.groups()
+    raw = bytearray()
+    at = 0
+    while at < len(name):
+        if name[at] != "_":
+            raw += name[at].encode("ascii")
+            at += 1
+        elif len(name) >= at + 3 and name[at + 1] in _ID_HEX and name[at + 2] in _ID_HEX:
+            raw.append(int(name[at + 1:at + 3], 16))
+            at += 3
+        else:
+            raise not_an_id
+    try:
+        folder = raw.decode("utf-8", "surrogatepass")
+    except UnicodeDecodeError:
+        raise not_an_id from None
+    if mail_id(folder, uid_validity, uid) != text:
+        raise not_an_id
+    return folder, uid_validity, uid
+
+
 def open_imap(server: str, port: int) -> imaplib.IMAP4:
     """Open a connection to the IMAP server (not logged in yet)."""
     return imaplib.IMAP4_SSL(server, port, timeout=IMAP_TIMEOUT_SECONDS)
@@ -246,16 +310,27 @@ def list_folders(conn: imaplib.IMAP4) -> list[str]:
     return names
 
 
-def open_folder(conn: imaplib.IMAP4, folder: str, tool: str) -> None:
-    """Select a folder for reading, or say which folders there are."""
+def open_folder(conn: imaplib.IMAP4, folder: str, tool: str) -> str:
+    """Select a folder for reading, or say which folders there are.
+    Returns the folder's UIDVALIDITY, which every id of a mail in it
+    carries ("0" when the server does not say)."""
     try:
-        status, answer = conn.select(quote_imap_mailbox(folder), readonly=True)
+        if folder.isascii():
+            status, answer = conn.select(quote_imap_mailbox(folder), readonly=True)
+        else:
+            # A name IMAP cannot be asked for as it is written (the server
+            # lists "Entwürfe" as "Entw&APw-rfe"): there is no such folder.
+            status, answer = "NO", ["the name is not ASCII"]
     except imaplib.IMAP4.abort:
         raise
     except imaplib.IMAP4.error as exc:
         status, answer = "NO", [str(exc)]
     if status == "OK":
-        return
+        _, values = conn.response("UIDVALIDITY")
+        for value in values or []:
+            if isinstance(value, bytes) and value.strip().isdigit():
+                return str(int(value))
+        return "0"
     log.warning("%s: folder %r could not be opened: %s", tool, folder, answer)
     names = list_folders(conn)
     if not names or folder in names:
@@ -600,13 +675,14 @@ def mail_importance(msg: email.message.Message) -> str:
 
 
 def email_summary(
-    uid: str,
+    item_id: str,
     msg: email.message.Message,
     received_at: Optional[datetime] = None,
 ) -> dict:
     """Build a concise email summary dict.
 
-    `id` is the IMAP UID inside its folder (what get_email takes).
+    `id` is what get_email takes (see mail_id): it says which folder the
+    mail is in, and is another one when the mail is moved.
     `message_id` is the mail's own id and stays the same wherever the mail
     is moved; `thread_id` is the id of the mail that started the
     conversation, so every mail of one conversation carries the same value.
@@ -627,7 +703,7 @@ def email_summary(
     thread = message_ids(msg.get("References", "")) or message_ids(msg.get("In-Reply-To", ""))
 
     summary = {
-        "id": uid,
+        "id": item_id,
         "message_id": message_id,
         "thread_id": thread[0] if thread else message_id,
         "from": decode_header_value(msg.get("From", "")),
@@ -700,14 +776,16 @@ def parse_fetch(data: Any) -> list[dict]:
     return parsed
 
 
-def mail_item(record: dict) -> Optional[dict]:
-    """One fetched message (headers) as an item of an email list.  Without
-    a UID there is no item: its id is what get_email is called with, and
-    the sequence number would open another mail there."""
+def mail_item(record: dict, folder: str, uid_validity: str) -> Optional[dict]:
+    """One fetched message (headers) of this folder as an item of an email
+    list.  Without a UID there is no item: its id is what get_email is
+    called with, and the sequence number would open another mail there."""
     if record.get("literal") is None or not record.get("uid"):
         return None
     msg = email.message_from_bytes(record["literal"])
-    item = email_summary(record["uid"], msg, record.get("received_at"))
+    item = email_summary(
+        mail_id(folder, uid_validity, record["uid"]), msg, record.get("received_at")
+    )
     if record.get("flags") is not None:
         item["is_read"] = "\\Seen" in record["flags"]
     return item
@@ -779,7 +857,7 @@ def batches(values: list, size: int) -> Iterator[list]:
 
 def handle_check_email(args: dict, imap: ImapManager) -> str:
     """Fetch emails from a mailbox folder."""
-    folder = args.get("folder") or "INBOX"
+    folder = str(args.get("folder") or "INBOX")
     try:
         limit = max(1, int(args.get("limit") or 20))
     except (TypeError, ValueError):
@@ -794,7 +872,7 @@ def handle_check_email(args: dict, imap: ImapManager) -> str:
 
     try:
         def _run(conn: imaplib.IMAP4) -> str:
-            open_folder(conn, folder, "check_email")
+            uid_validity = open_folder(conn, folder, "check_email")
 
             # Build IMAP search criteria
             criteria = []
@@ -841,7 +919,7 @@ def handle_check_email(args: dict, imap: ImapManager) -> str:
                 record = (fetched or {}).get(mid)
                 if record is None:
                     continue
-                summary = mail_item(record)
+                summary = mail_item(record, folder, uid_validity)
                 if summary is None:
                     continue
 
@@ -871,24 +949,35 @@ def handle_check_email(args: dict, imap: ImapManager) -> str:
 
 def handle_get_email(args: dict, imap: ImapManager) -> str:
     """Read the full content of a specific email."""
-    email_id = str(args.get("email_id") or "").strip()
-    if not email_id:
+    given = args.get("email_id")
+    if given is None or (isinstance(given, str) and not given.strip()):
         raise ToolFailure("invalid_arguments", "An email id is required.")
+    folder, uid_validity, uid = parse_mail_id(given)
+    email_id = mail_id(folder, uid_validity, uid)
     not_found = ToolFailure(
         "email_not_found",
-        "No email with this id is in the inbox. "
+        f"No email with this id is in the folder '{shown(folder)}'. "
         "Use the id of a check_email or search_emails item.",
     )
-    if not email_id.isdigit():
-        raise not_found
-    # The UID as the server writes it, to compare with what it answers.
-    email_id = str(int(email_id))
 
     log.info("get_email: id=%s", email_id)
 
     try:
         def _run(conn: imaplib.IMAP4_SSL) -> str:
-            open_folder(conn, "INBOX", "get_email")
+            # The folder the id names, and only as the folder it was when
+            # the id was handed out: after a rebuild its UIDs are other mails.
+            current = open_folder(conn, folder, "get_email")
+            if current != uid_validity:
+                log.warning(
+                    "get_email: id=%s is from UIDVALIDITY %s, the folder has %s now",
+                    email_id, uid_validity, current,
+                )
+                raise ToolFailure(
+                    "email_not_found",
+                    f"The folder '{shown(folder)}' was rebuilt since this id was handed out, "
+                    "so the id no longer points at an email. "
+                    "List the folder again with check_email or search_emails.",
+                )
 
             # The mail is asked for by UID, in the two ways servers hand out
             # a whole mail.  An answer is taken only when it names this UID
@@ -897,8 +986,8 @@ def handle_get_email(args: dict, imap: ImapManager) -> str:
             raw_email = None
             answered = False
             for what in ("RFC822", "BODY.PEEK[]"):
-                fetched = fetch_by_uid(conn, [email_id], f"(UID {what})", "get_email")
-                record = (fetched or {}).get(email_id)
+                fetched = fetch_by_uid(conn, [uid], f"(UID {what})", "get_email")
+                record = (fetched or {}).get(uid)
                 if record is None:
                     continue
                 answered = True
@@ -910,7 +999,7 @@ def handle_get_email(args: dict, imap: ImapManager) -> str:
             if raw_email is None:
                 # Not there, or there and not readable?  The server is asked
                 # whether a mail with this UID exists, and nothing is fetched.
-                if not answered and email_id not in search_uids(conn, f"UID {email_id}", "get_email"):
+                if not answered and uid not in search_uids(conn, f"UID {uid}", "get_email"):
                     raise not_found
                 log.error("get_email: the mail with id=%s is there but could not be read", email_id)
                 raise internal_failure("get_email")
@@ -1190,7 +1279,7 @@ def handle_search_emails(args: dict, imap: ImapManager) -> str:
     subject_filter = args.get("subject")
     since = read_date("since_date", args.get("since_date"))
     before = read_date("before_date", args.get("before_date"))
-    folder = args.get("folder") or "INBOX"
+    folder = str(args.get("folder") or "INBOX")
     limit = args.get("limit", 20)
 
     log.info("search_emails: query=%s from=%s subject=%s folder=%s",
@@ -1198,7 +1287,7 @@ def handle_search_emails(args: dict, imap: ImapManager) -> str:
 
     try:
         def _run(conn: imaplib.IMAP4_SSL) -> str:
-            open_folder(conn, folder, "search_emails")
+            uid_validity = open_folder(conn, folder, "search_emails")
 
             # Build search criteria
             criteria = []
@@ -1228,7 +1317,7 @@ def handle_search_emails(args: dict, imap: ImapManager) -> str:
                 if record is None or record["literal"] is None:
                     continue
                 msg = email.message_from_bytes(record["literal"])
-                emails.append(email_summary(mid, msg))
+                emails.append(email_summary(mail_id(folder, uid_validity, mid), msg))
 
             return json.dumps({"emails": emails, "total": len(emails)})
 
@@ -1265,8 +1354,7 @@ class InboxWatch:
         conn = open_imap(self._server, self._port)
         self._conn = conn
         imap_login(conn, self._email, self._password)
-        open_folder(conn, self._folder, "watch_inbox")
-        self.uid_validity = self._response_number("UIDVALIDITY") or "0"
+        self.uid_validity = open_folder(conn, self._folder, "watch_inbox")
         uid_next = self._response_number("UIDNEXT")
         self.uid_next = int(uid_next) if uid_next else self._highest_uid() + 1
         # What the server can do is asked after login: some only say then.
@@ -1313,11 +1401,10 @@ class InboxWatch:
         if fetched is None:
             raise imaplib.IMAP4.abort("fetch failed")
         items = []
-        for record in fetched.values():
-            item = mail_item(record)
+        for uid in sorted(fetched, key=int):
+            item = mail_item(fetched[uid], self._folder, self.uid_validity)
             if item is not None:
                 items.append(item)
-        items.sort(key=lambda item: int(item["id"]))
         return items
 
     def wait(self, seconds: float, stopped: Callable[[], bool]) -> bool:
@@ -1421,7 +1508,7 @@ def watch_inbox_chunks(
     `stopped()` says so; raises when the mailbox cannot be reached twice in
     a row.
     """
-    folder = args.get("folder") or "INBOX"
+    folder = str(args.get("folder") or "INBOX")
     validity, last_uid = parse_listen_cursor(args.get("cursor"))
     first = True
     failures = 0

@@ -3,7 +3,8 @@
 It speaks just enough IMAP for the mail tools: LOGIN, LIST, EXAMINE, SEARCH,
 FETCH (headers and whole mails), IDLE, NOOP and LOGOUT, over a plain local
 socket.  A mail keeps its UID for good; its sequence number is its place in
-the folder and moves up when a mail before it is removed.  The
+the folder and moves up when a mail before it is removed.  An account can
+have several folders; each counts its own UIDs.  The
 tests point the capability at it, so the real imaplib code runs and no
 real mailbox is ever touched.
 """
@@ -83,7 +84,10 @@ class FakeImapServer:
     ) -> None:
         # An ssl.SSLContext: connections are encrypted, as the real ones are.
         self.tls = tls
+        # The inbox - and, unless `folders` says otherwise, any folder asked for.
         self.mailbox = mailbox
+        # Further folders by name, each with its own mails and UIDs.
+        self.mailboxes: dict[str, Mailbox] = {}
         self.idle = idle
         self.send_uidnext = send_uidnext
         self.flags_after_literal = flags_after_literal
@@ -117,6 +121,15 @@ class FakeImapServer:
         threading.Thread(target=self._accept, daemon=True).start()
 
     # ── for the tests ────────────────────────────────────────────────────
+
+    def add_folder(self, name: str, mailbox: Mailbox) -> Mailbox:
+        """Give the account another folder.  From then on only the folders
+        it was given exist."""
+        if self.folders is None:
+            self.folders = ["INBOX"]
+        self.folders.append(name)
+        self.mailboxes[name] = mailbox
+        return mailbox
 
     def drop_connections(self) -> None:
         """Cut every open connection, as a network or the server would."""
@@ -164,6 +177,7 @@ class FakeImapServer:
     def _serve(self, connection: socket.socket) -> None:
         reader = connection.makefile("rb")
         send = connection.sendall
+        selected = self.mailbox
         try:
             send(b"* OK fake IMAP ready\r\n")
             while True:
@@ -198,24 +212,25 @@ class FakeImapServer:
                     ):
                         send(f"{tag} NO [NONEXISTENT] server detail about {folder}\r\n".encode())
                         continue
-                    with self.mailbox.lock:
-                        count, next_uid = len(self.mailbox.messages), self.mailbox.next_uid
+                    selected = self.mailboxes.get(folder, self.mailbox)
+                    with selected.lock:
+                        count, next_uid = len(selected.messages), selected.next_uid
                     send(f"* FLAGS (\\Seen)\r\n* {count} EXISTS\r\n* 0 RECENT\r\n".encode())
-                    send(f"* OK [UIDVALIDITY {self.mailbox.uid_validity}] valid\r\n".encode())
+                    send(f"* OK [UIDVALIDITY {selected.uid_validity}] valid\r\n".encode())
                     if self.send_uidnext:
                         send(f"* OK [UIDNEXT {next_uid}] next\r\n".encode())
                 elif command == "SEARCH":
-                    found = self._search(arguments, by_uid)
+                    found = self._search(selected, arguments, by_uid)
                     send(("* SEARCH" + "".join(f" {number}" for number in found) + "\r\n").encode())
                 elif command == "FETCH":
-                    if not self._fetch(send, arguments, by_uid):
+                    if not self._fetch(selected, send, arguments, by_uid):
                         send(f"{tag} NO nothing to fetch\r\n".encode())
                         continue
                 elif command == "IDLE":
                     if not self.idle:
                         send(f"{tag} BAD IDLE is not supported\r\n".encode())
                         continue
-                    self._idle(connection, reader)
+                    self._idle(selected, connection, reader)
                 elif command == "LOGOUT":
                     self.logouts += 1
                     send(f"* BYE bye\r\n{tag} OK done\r\n".encode())
@@ -231,7 +246,7 @@ class FakeImapServer:
             except OSError:
                 pass
 
-    def _search(self, criteria: str, by_uid: bool) -> list[int]:
+    def _search(self, mailbox: Mailbox, criteria: str, by_uid: bool) -> list[int]:
         words = criteria.split()
         unseen = "UNSEEN" in words
         since = None
@@ -244,8 +259,8 @@ class FakeImapServer:
                 above = int(wanted.split(":")[0])
             else:
                 exactly = int(wanted)
-        with self.mailbox.lock:
-            messages = list(self.mailbox.messages)
+        with mailbox.lock:
+            messages = list(mailbox.messages)
         found = []
         for seq, message in enumerate(messages, start=1):
             if unseen and "\\Seen" in message["flags"]:
@@ -260,10 +275,10 @@ class FakeImapServer:
             found.append(message["uid"] if by_uid else seq)
         return found
 
-    def _fetch(self, send, arguments: str, by_uid: bool) -> bool:
+    def _fetch(self, mailbox: Mailbox, send, arguments: str, by_uid: bool) -> bool:
         wanted, _, items = arguments.partition(" ")
-        with self.mailbox.lock:
-            messages = list(self.mailbox.messages)
+        with mailbox.lock:
+            messages = list(mailbox.messages)
         if not messages:
             return False
         if wanted == "*":
@@ -304,10 +319,10 @@ class FakeImapServer:
                 send(message["header"] + f"{uid_after})\r\n".encode())
         return True
 
-    def _idle(self, connection: socket.socket, reader) -> None:
+    def _idle(self, mailbox: Mailbox, connection: socket.socket, reader) -> None:
         told = threading.Event()
-        with self.mailbox.lock:
-            self.mailbox.listeners.append(told.set)
+        with mailbox.lock:
+            mailbox.listeners.append(told.set)
         try:
             if self.on_idle_start is not None:
                 # A mail that arrives in this very moment is announced in
@@ -316,7 +331,7 @@ class FakeImapServer:
                 hook()
                 told.clear()
                 connection.sendall(
-                    f"+ idling\r\n* {len(self.mailbox.messages)} EXISTS\r\n".encode()
+                    f"+ idling\r\n* {len(mailbox.messages)} EXISTS\r\n".encode()
                 )
             else:
                 connection.sendall(b"+ idling\r\n")
@@ -324,7 +339,7 @@ class FakeImapServer:
             while True:
                 if told.is_set():
                     told.clear()
-                    connection.sendall(f"* {len(self.mailbox.messages)} EXISTS\r\n".encode())
+                    connection.sendall(f"* {len(mailbox.messages)} EXISTS\r\n".encode())
                 pending = getattr(connection, "pending", lambda: 0)()
                 readable, _, _ = select.select([connection], [], [], 0 if pending else 0.01)
                 if readable or pending:
@@ -335,5 +350,5 @@ class FakeImapServer:
                         return
         finally:
             self.idling.clear()
-            with self.mailbox.lock:
-                self.mailbox.listeners.remove(told.set)
+            with mailbox.lock:
+                mailbox.listeners.remove(told.set)

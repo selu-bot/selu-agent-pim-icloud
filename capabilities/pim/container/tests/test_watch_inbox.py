@@ -115,7 +115,7 @@ class Arrivals(ListenerTest):
         item = chunk["items"][0]
         # The same item the list returns: one kind, read one way.
         self.assertEqual(item["message_id"], "offer@roofer.example")
-        self.assertEqual(item["id"], "1")
+        self.assertEqual(item["id"], "INBOX:77:1")
         for field in ("from_name", "from_address", "thread_id", "importance", "subject", "date"):
             self.assertIn(field, item)
         # And the next one too: the waiting was taken up again.

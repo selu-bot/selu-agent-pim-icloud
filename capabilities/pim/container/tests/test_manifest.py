@@ -189,7 +189,7 @@ class MailDeclarationTest(unittest.TestCase):
         self.assertIn(value_of(KIND["item"]["hints"]["importance"], item), ("low", "normal", "high"))
         # The whole mail can be fetched with what the item carries.
         detail = contract.render_args(KIND["detail"]["args"], item)
-        self.assertEqual(detail, {"email_id": "1"})
+        self.assertEqual(detail, {"email_id": "INBOX:77:1"})
 
     def poll(self, cursor):
         watcher = BLOCK["watchers"][0]

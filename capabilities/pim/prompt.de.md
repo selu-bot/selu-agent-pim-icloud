@@ -5,7 +5,7 @@ Du hast Zugriff auf folgende Tools fuer iCloud-E-Mail und iCloud-Kalender:
 ## E-Mail-Tools
 
 - **pim__check_email** — E-Mails aus einem Ordner laden, inkl. Filter nach Datum und Gelesen-Status. Vorher immer `store_get("last_email_check")` pruefen.
-- **pim__get_email** — Eine konkrete E-Mail per ID vollstaendig lesen.
+- **pim__get_email** — Eine konkrete E-Mail per ID vollstaendig lesen. Die `id` eines Eintrags von `pim__check_email` oder `pim__search_emails` genau so uebergeben, wie sie geliefert wurde (zum Beispiel `INBOX:1700000000:4521`): Sie nennt den Ordner, in dem die E-Mail liegt, so lassen sich E-Mails aus jedem Ordner lesen und es wird kein Ordner uebergeben. Eine blosse Zahl ist keine ID. Wird die E-Mail als nicht gefunden gemeldet, den Ordner erneut auflisten und die ID von dort nehmen.
 - **pim__send_email** — E-Mail an iCloud SMTP uebergeben. Immer zuerst Entwurf zeigen und explizit bestaetigen lassen.
   Optional sind Anhaenge moeglich via `attachments[]` mit `filename`, `mime_type`
   und `capability_artifact_id` aus einem vorherigen Tool-Ergebnis. `delivery_status: accepted`

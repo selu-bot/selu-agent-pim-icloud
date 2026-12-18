@@ -11,7 +11,7 @@ capabilities:
         description: Prüfe Mailbox-Ordner und liefere E-Mail-Zusammenfassungen, optional nach Datum oder Ungelesen-Status gefiltert.
       get_email:
         display_name: E-Mail lesen
-        description: Lies eine konkrete E-Mail per ID vollständig.
+        description: Lies eine konkrete E-Mail vollständig, in welchem Ordner sie auch liegt, anhand der ID aus einer E-Mail-Liste.
       send_email:
         display_name: E-Mail senden
         description: Übergib eine E-Mail nach expliziter Nutzerbestätigung an iCloud SMTP, speichere eine Kopie unter „Gesendet“ und unterstütze optionale Anhänge; die Annahme bestätigt keine Zustellung.

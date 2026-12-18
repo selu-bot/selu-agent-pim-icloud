@@ -3,9 +3,9 @@ another one.
 
 A mail has two numbers.  Its UID stays with it for good; its sequence
 number is its place in the folder and changes whenever a mail before it is
-deleted.  The ids the tools hand out are UIDs.  In a mailbox where mails
-were deleted the two differ, and a UID used as a sequence number points at
-a different mail.
+deleted.  The ids the tools hand out end in the UID (see test_mail_ids for
+the rest of an id).  In a mailbox where mails were deleted the two differ,
+and a UID used as a sequence number points at a different mail.
 """
 
 import json
@@ -18,8 +18,13 @@ from tests import CONFIG, point_at, server
 from tests.fake_imap import FakeImapServer, Mailbox
 
 GENERIC = "The requested operation could not be completed."
+
+
+def inbox(uid) -> str:
+    """The id of the inbox mail with this UID."""
+    return f"INBOX:77:{uid}"
 NOT_FOUND = (
-    "email_not_found: No email with this id is in the inbox. "
+    "email_not_found: No email with this id is in the folder 'INBOX'. "
     "Use the id of a check_email or search_emails item."
 )
 
@@ -74,8 +79,8 @@ class GetEmail(AfterDeletions):
     def test_a_mail_is_read_by_its_uid(self):
         for uid in ("3", "4", "5"):
             with self.subTest(uid=uid):
-                mail = self.result("get_email", email_id=uid)
-                self.assertEqual(mail["id"], uid)
+                mail = self.result("get_email", email_id=inbox(uid))
+                self.assertEqual(mail["id"], inbox(uid))
                 self.assertEqual(mail["subject"], f"Mail {uid}")
                 self.assertEqual(mail["message_id"], f"<mail-{uid}@roofer.example>")
                 self.assertEqual(mail["body_text"].strip(), f"Text of Mail {uid}")
@@ -95,11 +100,11 @@ class GetEmail(AfterDeletions):
         # first mail; the third mail is the one with UID 5.
         self.fake.unreadable_uid_bodies = True
         with self.logged() as log:
-            response = self.invoke("get_email", email_id="3")
+            response = self.invoke("get_email", email_id=inbox(3))
         self.assertNotIn("Mail 5", response.result_json.decode())
         self.assertFalse(response.result_json)
         self.assertEqual(response.error, f"get_email_failed: {GENERIC}")
-        self.assertIn("id=3", "\n".join(log.output))
+        self.assertIn("id=INBOX:77:3", "\n".join(log.output))
         self.only_by_uid()
 
     def test_a_deleted_mail_is_not_found_even_where_another_took_its_place(self):
@@ -109,15 +114,15 @@ class GetEmail(AfterDeletions):
             self.fake.unreadable_uid_bodies = answers_unreadable
             for uid in ("1", "2", "6", "99"):
                 with self.subTest(uid=uid, answers_unreadable=answers_unreadable):
-                    self.assertEqual(self.error("get_email", email_id=uid), NOT_FOUND)
+                    self.assertEqual(self.error("get_email", email_id=inbox(uid)), NOT_FOUND)
         self.only_by_uid()
 
     def test_an_answer_about_another_mail_is_not_returned(self):
         self.fake.answer_with_uid = 5
         # Asked for itself, that mail is of course returned.
-        self.assertEqual(self.result("get_email", email_id="5")["subject"], "Mail 5")
+        self.assertEqual(self.result("get_email", email_id=inbox(5))["subject"], "Mail 5")
         with self.logged() as log:
-            response = self.invoke("get_email", email_id="3")
+            response = self.invoke("get_email", email_id=inbox(3))
         self.assertFalse(response.result_json)
         self.assertEqual(response.error, f"get_email_failed: {GENERIC}")
         self.assertIn("UID 5", "\n".join(log.output))
@@ -125,23 +130,20 @@ class GetEmail(AfterDeletions):
     def test_an_answer_that_does_not_say_which_mail_it_is_is_not_returned(self):
         self.fake.omit_uid = True
         with self.logged():
-            self.assertEqual(self.error("get_email", email_id="3"), f"get_email_failed: {GENERIC}")
+            self.assertEqual(self.error("get_email", email_id=inbox(3)), f"get_email_failed: {GENERIC}")
 
     def test_the_uid_may_stand_after_the_mail(self):
         self.fake.uid_after_literal = True
-        self.assertEqual(self.result("get_email", email_id="4")["subject"], "Mail 4")
-
-    def test_an_id_written_with_leading_zeros_is_the_same_mail(self):
-        self.assertEqual(self.result("get_email", email_id="004")["subject"], "Mail 4")
+        self.assertEqual(self.result("get_email", email_id=inbox(4))["subject"], "Mail 4")
 
 
 class Lists(AfterDeletions):
-    """The ids in a list are UIDs, whatever the server's answer looks like."""
+    """The ids in a list name the UID, whatever the server's answer looks like."""
 
     def ids(self, tool, **args):
         return {item["id"]: item["subject"] for item in self.result(tool, **args)["emails"]}
 
-    EXPECTED = {"3": "Mail 3", "4": "Mail 4", "5": "Mail 5"}
+    EXPECTED = {inbox(3): "Mail 3", inbox(4): "Mail 4", inbox(5): "Mail 5"}
 
     def test_the_lists_carry_uids(self):
         self.assertEqual(self.ids("check_email"), self.EXPECTED)

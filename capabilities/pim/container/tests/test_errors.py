@@ -128,7 +128,7 @@ class MailErrors(Invoking, unittest.TestCase):
         expected = "authentication_failed: iCloud rejected the email address or app-specific password."
         for tool in ("check_email", "get_email", "search_emails", "watch_inbox"):
             with self.subTest(tool=tool):
-                error = self.error(tool, email_id="1")
+                error = self.error(tool, email_id="INBOX:77:1")
                 self.assertEqual(error, expected)
                 self.assertNotIn(CONFIG["APP_PASSWORD"], error)
                 self.assertNotIn(CONFIG["EMAIL_ADDRESS"], error)
@@ -138,19 +138,24 @@ class MailErrors(Invoking, unittest.TestCase):
         self.fake.close()
         expected = "imap_unavailable: The iCloud mailbox could not be reached. Try again later."
         self.assertEqual(self.error("check_email"), expected)
-        self.assertEqual(self.error("get_email", email_id="1"), expected)
+        self.assertEqual(self.error("get_email", email_id="INBOX:77:1"), expected)
         self.assertEqual(self.error("search_emails", query="roof"), expected)
         self.assertEqual(self.error("watch_inbox"), expected)
         self.assertEqual(self.stream_error("watch_inbox"), expected)
 
     def test_an_email_id_that_is_not_known_is_said(self):
         self.mailbox.add("The only one")
-        expected = (
-            "email_not_found: No email with this id is in the inbox. "
-            "Use the id of a check_email or search_emails item."
+        self.assertEqual(
+            self.error("get_email", email_id="INBOX:77:99"),
+            "email_not_found: No email with this id is in the folder 'INBOX'. "
+            "Use the id of a check_email or search_emails item.",
         )
-        self.assertEqual(self.error("get_email", email_id="99"), expected)
-        self.assertEqual(self.error("get_email", email_id="offer-1@roofer.example"), expected)
+        not_an_id = (
+            "invalid_arguments: email_id is not the id of an email. "
+            "Pass the id of a check_email or search_emails item exactly as it was returned."
+        )
+        self.assertEqual(self.error("get_email", email_id="99"), not_an_id)
+        self.assertEqual(self.error("get_email", email_id="offer-1@roofer.example"), not_an_id)
         self.assertEqual(
             self.error("get_email"), "invalid_arguments: An email id is required."
         )
@@ -185,7 +190,7 @@ class MailErrors(Invoking, unittest.TestCase):
         detail = "backend detail about anna@roofer.example"
         for tool, args in (
             ("check_email", {}),
-            ("get_email", {"email_id": "1"}),
+            ("get_email", {"email_id": "INBOX:77:1"}),
             ("search_emails", {"query": "roof"}),
         ):
             with self.subTest(tool=tool):

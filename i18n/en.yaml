@@ -11,7 +11,7 @@ capabilities:
         description: Check mailbox folders and return email summaries, optionally filtered by date or unread status.
       get_email:
         display_name: Read email
-        description: Read a specific email in full by ID.
+        description: Read a specific email in full, in whichever folder it is, by the id from an email list.
       send_email:
         display_name: Send email
         description: Submit an email to iCloud SMTP after explicit user confirmation, save a copy in Sent, and support optional attachments; acceptance does not confirm recipient delivery.
