@@ -282,10 +282,13 @@ proactivity:
       label: { en: "New email", de: "Neue E-Mail" }
       seen_in: { en: "an email", de: "einer E-Mail" }
       description: >
-        A new email in the user's iCloud inbox. Personal mail from people the
-        user knows, and answers to something the user is waiting for, matter.
-        Newsletters, advertising and automatic notifications rarely do; the
-        skill marks mailing-list mail and automatic replies as low. The item
+        A new email in the user's iCloud inbox. Personal mail from a real
+        person, answers the user is waiting for, and anything about the user's
+        own affairs matter, also when a machine sent it: their child's school,
+        their own money (payslip, invoice, reminder to pay), health, home, an
+        authority. Newsletters and advertising do not. Mailing-list mail and
+        automatic replies are marked low: a hint about how it was sent, not
+        what it says; schools and billing services use lists too. The item
         holds sender, subject and date only: read the whole mail with the
         detail tool before judging what it asks for.
       importance: normal

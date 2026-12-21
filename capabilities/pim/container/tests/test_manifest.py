@@ -162,6 +162,19 @@ class Declaration(unittest.TestCase):
         self.assertEqual(credential["scope"], "user")
 
 
+class WhatTheJudgingReads(unittest.TestCase):
+    """The server's judging reads the kind's description, up to 600 characters."""
+
+    def test_the_description_fits_and_does_not_wave_automatic_mail_through(self):
+        words = " ".join(KIND["description"].split())
+        self.assertLessEqual(len(words), 600)
+        # A payslip, an invoice and a school's letter are sent by machines.
+        self.assertNotIn("automatic notifications rarely", words)
+        for needed in ("own affairs", "child's school", "payslip", "invoice", "also when a machine sent it"):
+            self.assertIn(needed, words)
+        self.assertIn("Newsletters and advertising do not", words)
+
+
 class MailDeclarationTest(unittest.TestCase):
     """A mailbox with one mail in it, and how the declaration reads it."""
 
