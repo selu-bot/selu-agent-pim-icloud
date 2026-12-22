@@ -18,9 +18,15 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# TLS verification depends on a current CA bundle.
+# TLS verification depends on a current CA bundle.  tesseract reads the
+# text of scanned PDF pages and pictures (get_attachment) with its German
+# model, which reads English as well; it is run as a program, on a picture
+# it is handed.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
+        tesseract-ocr tesseract-ocr-deu \
+    # The model that guesses how a page is turned: never asked for.
+    && rm -f /usr/share/tesseract-ocr/*/tessdata/osd.traineddata \
     && rm -rf /var/lib/apt/lists/*
 
 # Install runtime dependencies only.
@@ -32,7 +38,7 @@ COPY --from=builder /build/capability_pb2.py .
 COPY --from=builder /build/capability_pb2_grpc.py .
 
 # Copy application code
-COPY server.py .
+COPY server.py attachments.py ./
 
 # Create non-root user
 RUN useradd --uid 1000 --create-home pim

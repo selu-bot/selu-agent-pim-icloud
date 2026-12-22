@@ -1,2 +1,4 @@
 # Needed by the tests only; not installed in the image.
 PyYAML==6.0.2
+# Writes the password-protected sample PDF of the attachment tests.
+pypdf==5.1.0

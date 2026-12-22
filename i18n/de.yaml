@@ -12,6 +12,9 @@ capabilities:
       get_email:
         display_name: E-Mail lesen
         description: Lies eine konkrete E-Mail vollständig, in welchem Ordner sie auch liegt, anhand der ID aus einer E-Mail-Liste.
+      get_attachment:
+        display_name: Anhang lesen
+        description: Lies den Inhalt eines E-Mail-Anhangs als Text - PDF (auch Scans), Word, Excel, Text, Einladungen, Kontaktkarten und mehr.
       send_email:
         display_name: E-Mail senden
         description: Übergib eine E-Mail nach expliziter Nutzerbestätigung an iCloud SMTP, speichere eine Kopie unter „Gesendet“ und unterstütze optionale Anhänge; die Annahme bestätigt keine Zustellung.

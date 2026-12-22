@@ -66,6 +66,26 @@ class Mailbox:
             tell()
         return uid
 
+    def add_raw(
+        self,
+        raw: bytes,
+        received: datetime = datetime(2026, 12, 17, 9, 0, 0, tzinfo=timezone.utc),
+    ) -> int:
+        """Deliver a whole mail as it came over the wire: its headers, an
+        empty line, and whatever follows (MIME parts, attachments)."""
+        head, _, body = raw.partition(b"\r\n\r\n")
+        with self.lock:
+            uid = self.next_uid
+            self.next_uid += 1
+            self.messages.append({
+                "uid": uid,
+                "received": received,
+                "flags": set(),
+                "header": head + b"\r\n\r\n",
+                "body": body,
+            })
+        return uid
+
     def remove(self, uid: int) -> None:
         """Delete a mail for good.  The ones after it move up one place:
         their sequence numbers change, their UIDs do not."""

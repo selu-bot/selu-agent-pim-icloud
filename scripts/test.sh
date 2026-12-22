@@ -22,6 +22,7 @@ docker run --rm \
     -w /repo/capabilities/pim/container \
     -e PYTHONPATH=/app:/tmp/dev \
     -e PYTHONDONTWRITEBYTECODE=1 \
+    -e PIM_EXPECT_OCR=1 \
     --entrypoint sh \
     "$image" \
     -c 'pip install -q --disable-pip-version-check --target /tmp/dev -r requirements-dev.txt && python -m unittest "$@"' sh "$@"

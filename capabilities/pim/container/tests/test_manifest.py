@@ -57,6 +57,7 @@ class RiskClasses(unittest.TestCase):
     EXPECTED = {
         "check_email": "read",
         "get_email": "read",
+        "get_attachment": "read",
         "send_email": "external",
         "search_emails": "read",
         "watch_inbox": "read",

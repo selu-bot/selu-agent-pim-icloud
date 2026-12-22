@@ -12,6 +12,9 @@ capabilities:
       get_email:
         display_name: Read email
         description: Read a specific email in full, in whichever folder it is, by the id from an email list.
+      get_attachment:
+        display_name: Read attachment
+        description: Read what is inside an email attachment as text - PDF (also scans), Word, Excel, text, invitations, contact cards and more.
       send_email:
         display_name: Send email
         description: Submit an email to iCloud SMTP after explicit user confirmation, save a copy in Sent, and support optional attachments; acceptance does not confirm recipient delivery.
