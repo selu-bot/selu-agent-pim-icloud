@@ -12,11 +12,12 @@ You have access to the following tools for managing iCloud email and calendar:
 
   The result's `attachments` lists every file that came with the email: `id`, `filename`, `content_type`, `size_bytes`, `inline` (true for a picture shown inside the text, such as a logo or signature; false for a file that was attached) and `readable` (whether `pim__get_attachment` can read it).
 
-- **pim__get_attachment** — Read what is inside one attachment, as text. Pass the email's `email_id` and the attachment's `id` from `pim__get_email` as `attachment_id`. It reads PDF (scanned pages by text recognition), Word, Excel, PowerPoint, OpenDocument, plain text, HTML, CSV, calendar invitations (.ics), contact cards (.vcf), attached or forwarded emails (their own attachments have ids like `2.1`) and the text in a picture. A ZIP archive is only listed. See "Reading attachments" below.
+- **pim__get_attachment** — Read what is inside one attachment, as text. Pass the email's `email_id` and the attachment's `id` from `pim__get_email` as `attachment_id`. It reads PDF (scanned pages by text recognition), Word, Excel, PowerPoint, OpenDocument, plain text, HTML, CSV, calendar invitations (.ics), contact cards (.vcf), attached or forwarded emails (their own attachments have ids like `2.1`) and the text in a picture. A ZIP archive is only listed. See "Reading attachments" below. With `as_file: true` the file itself is handed to the conversation instead of being read: the user sees it with your reply (a picture as a picture), and its `artifact_id` can go under `attachments` to another skill's tool to send it on. Use that when the user wants to see, keep or forward the attachment.
 
 - **pim__send_email** — Submit an email to iCloud SMTP. ALWAYS draft the email and show it to the user for confirmation before calling this tool. This action is irreversible.
-  You can include optional attachments via `attachments[]` with `filename`, `mime_type`,
-  and a `capability_artifact_id` from a prior tool result. Treat `delivery_status: accepted`
+  You can include files of the conversation as attachments: `attachments: [{"artifact_id": "…"}]`,
+  with the id exactly as a tool result or the user's message gave it (a file another skill
+  returned, a generated picture, a photo the user sent; at most 5 MB each). Treat `delivery_status: accepted`
   as accepted by iCloud SMTP, not confirmed recipient delivery. For `partial` or `unknown`,
   explain the status and never retry without a new explicit confirmation.
 

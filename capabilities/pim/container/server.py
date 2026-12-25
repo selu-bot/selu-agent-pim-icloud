@@ -1377,8 +1377,41 @@ def handle_get_email(args: dict, imap: ImapManager) -> str:
         raise visible_failure("get_email", e, mail_failure) from None
 
 
-def handle_get_attachment(args: dict, imap: ImapManager) -> str:
-    """Read what is inside one attachment of an email, as text."""
+# Files handed to the conversation wait here for the server to collect
+# them, which it does right after the call.
+MAX_OUTPUT_FILES_BYTES = 72 * 1024 * 1024
+OUTPUT_FILE_SECONDS = 10 * 60
+
+
+class OutputFiles:
+    """Attachments handed over as files, until the server has collected them."""
+
+    def __init__(self) -> None:
+        self._files: dict[str, dict] = {}
+        self._lock = threading.Lock()
+
+    def put(self, data: bytes, filename: str, mime_type: str) -> str:
+        artifact_id = "out-" + uuid4().hex
+        now = time.monotonic()
+        with self._lock:
+            for known in [key for key, held in self._files.items() if held["until"] < now]:
+                del self._files[known]
+            while self._files and sum(len(f["data"]) for f in self._files.values()) + len(data) > MAX_OUTPUT_FILES_BYTES:
+                del self._files[next(iter(self._files))]
+            self._files[artifact_id] = {
+                "data": data, "filename": filename, "mime_type": mime_type,
+                "until": now + OUTPUT_FILE_SECONDS,
+            }
+        return artifact_id
+
+    def take(self, artifact_id: str) -> Optional[dict]:
+        with self._lock:
+            return self._files.pop(artifact_id, None)
+
+
+def handle_get_attachment(args: dict, imap: ImapManager, output: Optional[OutputFiles] = None) -> str:
+    """Read what is inside one attachment of an email, as text; or, with
+    as_file, hand the file itself to the conversation."""
     given = args.get("email_id")
     if given is None or (isinstance(given, str) and not given.strip()):
         raise ToolFailure("invalid_arguments", "An email id is required.")
@@ -1432,6 +1465,37 @@ def handle_get_attachment(args: dict, imap: ImapManager) -> str:
             "inline": entry["inline"],
         }
         inner = attached_message(part)
+        if args.get("as_file") is True:
+            # The file itself, as it was sent: shown to the person with the
+            # reply and passed on by its artifact_id.  It is not read here.
+            if output is None:
+                raise ToolFailure("not_supported", "Files cannot be handed over here.")
+            if entry["size_bytes"] > MAX_READ_ATTACHMENT_BYTES:
+                raise ToolFailure(
+                    "attachment_too_large",
+                    f"This attachment is larger than {MAX_READ_ATTACHMENT_BYTES // (1024 * 1024)} MB "
+                    "and cannot be handed over.",
+                )
+            data = inner.as_bytes() if inner is not None else (part.get_payload(decode=True) or b"")
+            if not data:
+                raise ToolFailure("attachment_empty", "This attachment is empty; there is no file to hand over.")
+            filename = os.path.basename(str(entry["filename"] or "").replace("\\", "/")).strip() or "attachment"
+            if inner is not None and not filename.lower().endswith(".eml"):
+                filename += ".eml"
+            mime_type = "message/rfc822" if inner is not None else (entry["content_type"] or "application/octet-stream")
+            answer["size_bytes"] = len(data)
+            answer["artifact"] = {
+                "capability_artifact_id": output.put(data, filename, mime_type),
+                "filename": filename,
+                "mime_type": mime_type,
+            }
+            answer["handed_over"] = (
+                "The file is handed to the conversation and shown to the person with your reply. "
+                "It was not read. To send it on, pass its artifact_id under attachments to the tool "
+                "of the skill that sends. It came from whoever sent the email: say whom it is from."
+            )
+            log.info("get_attachment: handed over as a file, bytes=%d", len(data))
+            return json.dumps(answer, ensure_ascii=False)
         if entry["size_bytes"] > MAX_READ_ATTACHMENT_BYTES:
             content = attachments.result(
                 "email" if inner is not None else attachments.kind_of(entry["filename"], entry["content_type"]),
@@ -2619,6 +2683,7 @@ class PimCapabilityServicer(capability_pb2_grpc.CapabilityServicer):
     def __init__(self) -> None:
         self._input_artifacts: dict[str, dict] = {}
         self._artifact_lock = threading.Lock()
+        self._output_files = OutputFiles()
         self._listeners: set[threading.Event] = set()
         self._listeners_lock = threading.Lock()
 
@@ -2683,7 +2748,7 @@ class PimCapabilityServicer(capability_pb2_grpc.CapabilityServicer):
                 elif tool_name == "get_email":
                     result = handle_get_email(args, imap)
                 elif tool_name == "get_attachment":
-                    result = handle_get_attachment(args, imap)
+                    result = handle_get_attachment(args, imap, self._output_files)
                 elif tool_name == "send_email":
                     result = handle_send_email(
                         args,
@@ -2828,10 +2893,21 @@ class PimCapabilityServicer(capability_pb2_grpc.CapabilityServicer):
         )
 
     def DownloadOutputArtifact(self, request, context):
-        yield capability_pb2.ArtifactChunk(
-            error="DownloadOutputArtifact is not supported by pim capability",
-            done=True,
-        )
+        """An attachment get_attachment handed over (as_file), for the server."""
+        held = self._output_files.take(request.capability_artifact_id)
+        if held is None:
+            yield capability_pb2.ArtifactChunk(error="This file is no longer available.", done=True)
+            return
+        data = held["data"]
+        size = 256 * 1024
+        for start in range(0, len(data), size):
+            if start == 0:
+                yield capability_pb2.ArtifactChunk(
+                    data=data[:size], filename=held["filename"], mime_type=held["mime_type"]
+                )
+            else:
+                yield capability_pb2.ArtifactChunk(data=data[start:start + size])
+        yield capability_pb2.ArtifactChunk(done=True)
 
 
 # ── Server entry point ───────────────────────────────────────────────────────

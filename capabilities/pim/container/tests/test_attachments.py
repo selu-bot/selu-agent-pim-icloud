@@ -645,6 +645,73 @@ class Limits(MailTest):
         )
 
 
+class HandingOver(MailTest):
+    """With as_file the attachment itself goes to the conversation."""
+
+    def hand_over(self, email_id, attachment_id="1"):
+        servicer = server.PimCapabilityServicer()
+        response = servicer.Invoke(
+            capability_pb2.InvokeRequest(
+                tool_name="get_attachment",
+                capability_id="pim",
+                args_json=json.dumps(
+                    {"email_id": email_id, "attachment_id": attachment_id, "as_file": True}
+                ).encode(),
+                config_json=json.dumps(CONFIG).encode(),
+            ),
+            None,
+        )
+        return servicer, response
+
+    def collected(self, servicer, artifact):
+        return list(servicer.DownloadOutputArtifact(
+            capability_pb2.DownloadOutputArtifactRequest(
+                capability_artifact_id=artifact["capability_artifact_id"]
+            ),
+            None,
+        ))
+
+    def test_the_file_is_handed_over_as_it_was_sent(self):
+        pdf = samples.text_pdf([INVOICE])
+        email_id = self.with_file(pdf, "Rechnung.pdf", "application/pdf")
+        servicer, response = self.hand_over(email_id)
+        self.assertEqual(response.error, "")
+        answer = json.loads(response.result_json)
+        artifact = answer["artifact"]
+        # Exactly what the server understands.
+        self.assertEqual(set(artifact), {"capability_artifact_id", "filename", "mime_type"})
+        self.assertEqual(artifact["filename"], "Rechnung.pdf")
+        self.assertEqual(artifact["mime_type"], "application/pdf")
+        self.assertEqual(answer["size_bytes"], len(pdf))
+        self.assertIn("shown to the person", answer["handed_over"])
+        # It was not read: no text of the file is in the result.
+        self.assertNotIn("text", answer)
+        chunks = self.collected(servicer, artifact)
+        self.assertEqual(b"".join(chunk.data for chunk in chunks), pdf)
+        self.assertEqual(chunks[0].filename, "Rechnung.pdf")
+        self.assertTrue(chunks[-1].done)
+        # Collected once; then it is gone.
+        self.assertIn("no longer available", self.collected(servicer, artifact)[0].error)
+
+    def test_a_name_never_leads_anywhere(self):
+        email_id = self.with_file(b"x" * 10, "../../etc/passwd", "text/plain")
+        _, response = self.hand_over(email_id)
+        self.assertEqual(json.loads(response.result_json)["artifact"]["filename"], "passwd")
+
+    def test_what_cannot_be_handed_over_is_said(self):
+        email_id = self.with_file(b"x", "a.txt", "text/plain")
+        _, response = self.hand_over(email_id, "3")
+        self.assertTrue(response.error.startswith("attachment_not_found:"), response.error)
+        self.assertFalse(response.result_json)
+
+    def test_reading_is_unchanged_without_as_file(self):
+        email_id = self.with_file(b"Hallo", "a.txt", "text/plain")
+        answer = self.read(email_id)
+        self.assertEqual(answer["text"], "Hallo")
+        self.assertNotIn("artifact", answer)
+        self.assertEqual(self.read(email_id, as_file=False)["text"], "Hallo")
+
+
 class Asking(MailTest):
     def test_an_attachment_the_mail_does_not_have(self):
         email_id = self.with_file(b"x", "a.txt", "text/plain")
