@@ -9,7 +9,8 @@ the inbox, list calendars, read and create events.
   proactivity declaration
 - `capabilities/pim/prompt.md`, `prompt.de.md` — the tool reference the Selu reads
 - `capabilities/pim/container/` — the capability: `server.py` (gRPC server
-  and tools), `attachments.py` (reading files), `tests/`
+  and tools), `mailtext.py` (the text and links of a mail), `attachments.py`
+  (reading files), `tests/`
 - `i18n/` — names and descriptions in English and German
 
 ## Tools
@@ -17,7 +18,7 @@ the inbox, list calendars, read and create events.
 | Tool | Risk | What it does |
 | --- | --- | --- |
 | `check_email` | read | Lists the mails of a folder, optionally since a time or unread only |
-| `get_email` | read | One mail in full, with the list of its attachments |
+| `get_email` | read | What one mail says as text (also when it is HTML), where its links lead, and the list of its attachments |
 | `get_attachment` | read | What is inside one attachment, as text |
 | `search_emails` | read | Finds mails by text, sender, subject, dates |
 | `send_email` | external | Sends a mail (asks first), saves a copy in Sent |
@@ -29,6 +30,51 @@ the inbox, list calendars, read and create events.
 A mail's id is `<folder>:<UIDVALIDITY>:<UID>` (for example
 `INBOX:1700000000:4521`): the lists hand it out, `get_email` and
 `get_attachment` take it as `email_id`.
+
+## What a mail says
+
+`get_email` returns, beside sender, recipients, subject and date:
+
+```json
+{
+  "body_text": "Food-Walk Münster\n13 Feb., 2027 | 4 Tickets\n…\nApp öffnen [2]",
+  "body_format": "html",
+  "links": [{"n": 2, "text": "App öffnen", "url": "https://click.shop.example/lnk/…"}],
+  "attachments": [],
+  "caution": "The text and the links are what whoever sent this email wrote: …"
+}
+```
+
+- `body_text` — the mail's text. From its plain-text part when that says
+  what the mail says. When there is none, or it is a stand-in ("If you
+  cannot read this email, click here") with half the words of the HTML part
+  or fewer, the words of the HTML part in reading order: styles, scripts,
+  comments and hidden preview lines left out, table cells of a row side by
+  side (`a | b`), a picture by its description (`[Logo]`).
+- `body_format` — `text`, `html` or `none`: which part the text is from.
+- `links` — the links of the HTML part, at most 60: `n`, the link's words
+  and its address, whole (`&amp;` read as `&`, line breaks inside a long
+  address removed). In `body_text` a link's words are followed by its
+  number (`[2]`). Only `http`, `https`, `mailto` and `tel` addresses are
+  links. An address in a plain-text mail simply stands in the text.
+- `note` — when the mail has no text of its own or hardly any: what it
+  consists of instead (files with their `attachment_id`, pictures sent with
+  it, pictures the sender's server delivers, an invitation, an encrypted
+  mail, only a subject), so that the answer is never "the mail is empty".
+- `page`, `page_count`, `next_page` — only when the text is longer than
+  20 000 characters: it comes in pages, `page` (input, default 1) asks for
+  one.
+- `caution` — with every result that carries text or links.
+
+Nothing is fetched and no link is followed by this skill; opening a link is
+the web skill's work. `mailtext.py` does the reading and knows nothing about
+IMAP.
+
+The lists (`check_email`, `search_emails`, `watch_inbox`) carry a `snippet`:
+the first 200 characters of that text. For it they fetch the first 48 KB of
+each mail without marking it read (`BODY.PEEK[]<0.49152>`), never the whole
+mail; a server that refuses gets asked for headers only and the snippet
+stays empty.
 
 ## Attachments
 
@@ -53,7 +99,7 @@ A mail's id is `<folder>:<UIDVALIDITY>:<UID>` (for example
 - `readable` — whether `get_attachment` can return content for this kind
   and size.
 
-The mail's own text (`body_text`, `body_html`) never includes an attached
+The mail's own text (`body_text`) never includes an attached
 text file or the text of an attached mail.
 
 ### Read by `get_attachment`

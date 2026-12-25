@@ -38,7 +38,7 @@ COPY --from=builder /build/capability_pb2.py .
 COPY --from=builder /build/capability_pb2_grpc.py .
 
 # Copy application code
-COPY server.py attachments.py ./
+COPY server.py attachments.py mailtext.py ./
 
 # Create non-root user
 RUN useradd --uid 1000 --create-home pim

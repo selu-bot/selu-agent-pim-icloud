@@ -10,6 +10,7 @@ real mailbox is ever touched.
 """
 
 import select
+import re
 import socket
 import threading
 from datetime import datetime, timezone
@@ -121,6 +122,11 @@ class FakeImapServer:
         self.omit_uid = False
         # or the answer is about another mail (the one with this UID).
         self.answer_with_uid: Optional[int] = None
+        # The server does not hand out the beginning of a mail (a partial
+        # fetch, `BODY.PEEK[]<0.n>`).
+        self.refuse_partial = False
+        # Every FETCH as it was asked.
+        self.fetches: list[str] = []
         # The folders the account has.  None: whatever is asked for exists.
         self.folders: Optional[list[str]] = None
         # Folders that are there and still cannot be opened.
@@ -305,7 +311,12 @@ class FakeImapServer:
             numbers = {messages[-1]["uid"] if by_uid else len(messages)}
         else:
             numbers = {int(number) for number in wanted.split(",")}
-        with_header = "RFC822.HEADER" in items
+        self.fetches.append(items)
+        # The beginning of a mail: sent like its headers, only longer.
+        partial = re.search(r"BODY\.PEEK\[\]<0\.(\d+)>", items)
+        if partial and self.refuse_partial:
+            return False
+        with_header = "RFC822.HEADER" in items or bool(partial)
         with_body = not with_header and ("RFC822" in items or "BODY" in items)
         for seq, message in enumerate(messages, start=1):
             if (message["uid"] if by_uid else seq) not in numbers:
@@ -331,12 +342,18 @@ class FakeImapServer:
                 send(whole + f"{uid_after})\r\n".encode())
             elif not with_header:
                 send((line + ")\r\n").encode())
-            elif self.flags_after_literal:
-                send((line + " RFC822.HEADER {%d}\r\n" % len(message["header"])).encode())
-                send(message["header"] + f" {flags}{uid_after})\r\n".encode())
             else:
-                send((line + f" {flags}" + " RFC822.HEADER {%d}\r\n" % len(message["header"])).encode())
-                send(message["header"] + f"{uid_after})\r\n".encode())
+                if partial:
+                    name = "BODY[]<0>"
+                    literal = (message["header"] + message["body"])[:int(partial.group(1))]
+                else:
+                    name, literal = "RFC822.HEADER", message["header"]
+                if self.flags_after_literal:
+                    send((line + f" {name} " + "{%d}\r\n" % len(literal)).encode())
+                    send(literal + f" {flags}{uid_after})\r\n".encode())
+                else:
+                    send((line + f" {flags} {name} " + "{%d}\r\n" % len(literal)).encode())
+                    send(literal + f"{uid_after})\r\n".encode())
         return True
 
     def _idle(self, mailbox: Mailbox, connection: socket.socket, reader) -> None:
