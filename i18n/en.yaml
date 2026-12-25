@@ -32,7 +32,10 @@ capabilities:
         description: Show upcoming calendar events for the next days.
       create_calendar_event:
         display_name: Create calendar event
-        description: Create a new calendar event after user confirmation.
+        description: Create a new calendar event after user confirmation, with location, notes and reminders.
+      update_calendar_event:
+        display_name: Change calendar event
+        description: Change the reminders, location, notes or title of an existing calendar event after user confirmation.
     credentials:
       EMAIL_ADDRESS:
         label: "iCloud email address"
@@ -61,3 +64,6 @@ approval:
     pim__create_calendar_event:
       label: Create calendar event
       message: I want to create this calendar event for you.
+    pim__update_calendar_event:
+      label: Change calendar event
+      message: I want to change this calendar event for you.

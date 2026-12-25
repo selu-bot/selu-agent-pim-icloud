@@ -32,7 +32,10 @@ capabilities:
         description: Zeige anstehende Kalendertermine für die nächsten Tage.
       create_calendar_event:
         display_name: Kalendereintrag erstellen
-        description: Erstelle nach Bestätigung einen neuen Kalendereintrag.
+        description: Erstelle nach Bestätigung einen neuen Kalendereintrag, mit Ort, Notizen und Erinnerungen.
+      update_calendar_event:
+        display_name: Kalendereintrag ändern
+        description: Ändere nach Bestätigung Erinnerungen, Ort, Notizen oder Titel eines bestehenden Kalendereintrags.
     credentials:
       EMAIL_ADDRESS:
         label: "iCloud-E-Mail-Adresse"
@@ -61,3 +64,6 @@ approval:
     pim__create_calendar_event:
       label: Kalendereintrag erstellen
       message: Ich möchte diesen Kalendereintrag für dich erstellen.
+    pim__update_calendar_event:
+      label: Kalendereintrag ändern
+      message: Ich möchte diesen Kalendereintrag für dich ändern.

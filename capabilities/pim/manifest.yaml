@@ -210,7 +210,10 @@ tools:
   - name: check_calendar
     description: >
       Get upcoming calendar events. Returns events sorted by start time
-      including title, time, location, and description.
+      including title, time, location, description and reminders. Each
+      event's id is what update_calendar_event takes. reminders lists the
+      alerts on an event: minutes_before the start and the same in words
+      (when); an empty list means the event has no alert.
     input_schema:
       type: object
       properties:
@@ -226,9 +229,11 @@ tools:
 
   - name: create_calendar_event
     description: >
-      Create a new calendar event. Always confirm the details with the user
-      before creating — calendar events are visible to others if the calendar
-      is shared.
+      Create a new calendar event, with a location, a description (notes)
+      and reminders (alerts) when wanted. Always confirm the details with the
+      user before creating — calendar events are visible to others if the
+      calendar is shared. An event gets no alert unless reminders is passed.
+      To change an event that exists, use update_calendar_event.
     input_schema:
       type: object
       properties:
@@ -243,10 +248,15 @@ tools:
           description: "End date/time in ISO 8601 format (e.g. 2026-03-15T15:00:00). For all-day events, this is an inclusive end date. Without it the event lasts one hour, or one day if all-day."
         location:
           type: string
-          description: "Event location (optional)"
+          description: "Where the event is, as plain text: a place name or an address (optional)"
         description:
           type: string
-          description: "Event description/notes (optional)"
+          description: "Notes on the event; may have several lines (optional)"
+        reminders:
+          type: array
+          items:
+            type: integer
+          description: "Alerts on the event, each as whole minutes before the start, at most 5. 0 = at the start, 15 = 15 minutes before, 60 = 1 hour, 120 = 2 hours, 1440 = 1 day, 2880 = 2 days, 10080 = 1 week before. Several values give several alerts, e.g. [1440, 60]. For an all-day event the start is 00:00 of its first day: 900 = the day before at 09:00, -540 = on the day at 09:00 (a negative number is after the start), 2340 = two days before at 09:00, 9540 = a week before at 09:00. Leave out for no alert."
         calendar_name:
           type: string
           description: "Which calendar to add the event to (use list_calendars to discover available names). Without it the default calendar from the skill's settings is used."
@@ -256,6 +266,50 @@ tools:
       required:
         - summary
         - start
+    risk: write
+    recommended_policy: ask
+
+  - name: update_calendar_event
+    description: >
+      Change an event that is already in the calendar: its reminders
+      (alerts), its location, its description (notes) or its title. Only
+      what is passed changes; everything else about the event stays as it
+      is, including its time, repetition and invited people. A repeating
+      event is changed as a whole, every occurrence. The time of an event
+      cannot be changed with this tool. Always confirm the change with the
+      user first — on an event with invited people a new title or location
+      is seen by them too.
+    input_schema:
+      type: object
+      properties:
+        event_id:
+          type: string
+          description: "The id of the event, exactly as check_calendar returned it (or the uid create_calendar_event returned)"
+        summary:
+          type: string
+          description: "New title. Leave out to keep the title."
+        location:
+          type: string
+          description: "New location as plain text; replaces the one there is. Leave out to keep it."
+        description:
+          type: string
+          description: "New notes; replace the ones there are, so to add to the notes pass the old text with the addition. Leave out to keep them."
+        reminders:
+          type: array
+          items:
+            type: integer
+          description: "Alerts on the event, each as whole minutes before the start, at most 5. 0 = at the start, 15 = 15 minutes before, 60 = 1 hour, 120 = 2 hours, 1440 = 1 day, 2880 = 2 days, 10080 = 1 week before. Several values give several alerts, e.g. [1440, 60]. For an all-day event the start is 00:00 of its first day: 900 = the day before at 09:00, -540 = on the day at 09:00 (a negative number is after the start), 2340 = two days before at 09:00, 9540 = a week before at 09:00. The list replaces the alerts the event has: to add one, pass the ones it has (minutes_before from check_calendar) plus the new one; to remove one, pass the others. Leave out to keep the alerts as they are."
+        clear:
+          type: array
+          items:
+            type: string
+            enum: [location, description, reminders]
+          description: "What to remove from the event altogether: location, description, reminders (all alerts). An empty text or an empty list does not remove anything; this does."
+        calendar_name:
+          type: string
+          description: "The calendar the event is in, as check_calendar named it (optional; without it every calendar is looked through)"
+      required:
+        - event_id
     risk: write
     recommended_policy: ask
 

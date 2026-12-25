@@ -24,8 +24,9 @@ the inbox, list calendars, read and create events.
 | `send_email` | external | Sends a mail (asks first), saves a copy in Sent |
 | `watch_inbox` | read | Stays open and reports new mail (used by Selu itself) |
 | `list_calendars` | read | The account's calendars |
-| `check_calendar` | read | Upcoming events |
-| `create_calendar_event` | write | Creates an event (asks first) |
+| `check_calendar` | read | Upcoming events, each with location, notes and reminders |
+| `create_calendar_event` | write | Creates an event, with location, notes and reminders (asks first) |
+| `update_calendar_event` | write | Changes the reminders, location, notes or title of an event (asks first) |
 
 A mail's id is `<folder>:<UIDVALIDITY>:<UID>` (for example
 `INBOX:1700000000:4521`): the lists hand it out, `get_email` and
@@ -196,6 +197,47 @@ above, list attachments with `find_attachments()` and read them with
 program with the `deu` model (see the `Dockerfile`); without `tesseract`
 scans and pictures are answered with a sentence instead of text.
 
+## Calendar events
+
+`check_calendar` returns for each event `id`, `uid`, `summary`, `start`,
+`end`, `all_day`, `calendar`, `status`, `attendees`, `location`,
+`description` (the first 2000 characters; `description_cut: true` when there
+is more) and `reminders`.
+
+A reminder is an alert at a number of minutes before the start:
+
+| Asked for | `reminders` | Written as |
+| --- | --- | --- |
+| at the start | `[0]` | `TRIGGER:PT0S` |
+| 15 minutes / 1 hour / 1 day before | `[15]` / `[60]` / `[1440]` | `-PT15M` / `-PT1H` / `-P1D` |
+| all-day event, the day before at 09:00 | `[900]` | `-PT15H` |
+| all-day event, on the day at 09:00 | `[-540]` | `PT9H` |
+
+An all-day event starts at 00:00 of its first day; a negative number is
+after the start. At most 5 per event. Each is written the way Apple Calendar
+writes its own alerts (`VALARM` with `ACTION:DISPLAY`, `DESCRIPTION`, `UID`
+and `X-WR-ALARMUID`). Read back, a reminder is
+`{"minutes_before": 15, "when": "15 minutes before"}`; an alert at a fixed
+time, which only Apple's apps set, is `{"at": "...", "when": "..."}`.
+
+`update_calendar_event` takes `event_id` and any of `summary`, `location`,
+`description`, `reminders`, plus `clear` (a list of `location`,
+`description`, `reminders`) for what is to go altogether. What is left out
+or empty stays as it is; `reminders` replaces the alerts the event has.
+
+- The event is changed in its own text (`caltext.py`): only the lines asked
+  for are replaced, every other line goes back as it came — repetition,
+  invited people, time zone, alarms that were not touched.
+- It is written with `If-Match`: an event changed elsewhere in the same
+  moment is not overwritten (`event_changed`).
+- A repeating event is changed as a whole, including occurrences that were
+  changed on their own. One occurrence alone cannot be changed.
+- The time of an event cannot be changed.
+- An alert at a fixed time, and Apple's "no alert" marker, stay unless
+  `clear` names `reminders`.
+- An invitation from someone else takes reminders; iCloud may refuse a new
+  title or place for it (`event_not_editable`).
+
 ## Tests
 
 ```sh
@@ -204,7 +246,8 @@ scripts/test.sh tests.test_attachments   # one module
 ```
 
 Nothing talks to a real account: mail goes to an IMAP server inside the test
-process, the calendar to stand-ins, and the sample files are made by
+process, the calendar to stand-ins and a small calendar server inside the
+test process, and the sample files are made by
 `tests/samples.py`.
 
 ## Release

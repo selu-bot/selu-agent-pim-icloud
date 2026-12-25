@@ -20,8 +20,9 @@ Du hast Zugriff auf folgende Tools fuer iCloud-E-Mail und iCloud-Kalender:
 ## Kalender-Tools
 
 - **pim__list_calendars** — Verfuegbare Kalender auflisten. Vor `create_calendar_event` zuerst nutzen.
-- **pim__check_calendar** — Kommende Termine fuer die naechsten N Tage anzeigen.
-- **pim__create_calendar_event** — Neuen Termin erstellen. Immer Start, Ende, Titel, Ort und Kalendername bestaetigen. Der Kalendername darf nur fehlen, wenn in den Einstellungen des Skills ein Standardkalender hinterlegt ist.
+- **pim__check_calendar** — Kommende Termine fuer die naechsten N Tage anzeigen. Jeder Termin hat seine `id`, `location` (Ort), `description` (Notizen) und `reminders`: die Erinnerungen daran, jede mit `minutes_before` (Minuten vor Beginn) und dasselbe in Worten (`when`). Eine leere Liste heisst: keine Erinnerung.
+- **pim__create_calendar_event** — Neuen Termin erstellen. `location` (Ort), `description` (Notizen) und `reminders` (Erinnerungen) koennen gesetzt werden. Immer Start, Ende, Titel, Ort, Erinnerungen und Kalendername bestaetigen. Der Kalendername darf nur fehlen, wenn in den Einstellungen des Skills ein Standardkalender hinterlegt ist.
+- **pim__update_calendar_event** — Einen bestehenden Termin aendern: Erinnerungen, Ort, Notizen oder Titel. Die `id` des Termins aus `pim__check_calendar` als `event_id` uebergeben und nur das, was sich aendern soll. Die Aenderung immer vorher bestaetigen lassen. Siehe "Erinnerungen, Ort und Notizen".
 
 ### Anhaenge lesen
 
@@ -57,6 +58,21 @@ Wenn ein Termin erstellt werden soll:
 1. `pim__list_calendars()`
 2. Kalenderauswahl und Termindetails bestaetigen lassen
 3. `pim__create_calendar_event(...)`
+
+### Erinnerungen, Ort und Notizen
+
+Du kannst an einem Termin Erinnerungen, einen Ort und Notizen setzen, beim Erstellen und nachtraeglich. Sage nie, dass du an einem Kalendertermin keine Erinnerung, keinen Ort oder keine Notizen setzen kannst.
+
+- `reminders` ist eine Liste ganzer Minuten vor Beginn; jede Zahl ist eine Erinnerung auf iPhone und Mac. "15 Minuten vorher" ist `[15]`, "eine Stunde vorher" `[60]`, "am Tag davor" `[1440]`, "eine Woche vorher" `[10080]`, "zum Beginn" `[0]`, "einen Tag und eine Stunde vorher" `[1440, 60]`.
+- Ein ganztaegiger Termin beginnt um 00:00 Uhr seines ersten Tages. "Am Vortag um 9" ist `[900]`, "am Tag selbst um 9" `[-540]` (eine negative Zahl liegt nach dem Beginn), "zwei Tage vorher um 9" `[2340]`, "eine Woche vorher um 9" `[9540]`.
+- Ein Termin hat keine Erinnerung, wenn du `reminders` nicht uebergibst. Will der Nutzer erinnert werden, ohne zu sagen wann, nimm 15 Minuten vorher (bei ganztaegigen Terminen den Vortag um 09:00) und sage das beim Bestaetigen.
+- `location` ist einfacher Text: ein Ortsname oder eine Adresse. `description` sind die Notizen; sie duerfen mehrere Zeilen haben.
+- Einen bestehenden Termin aendern: mit `pim__check_calendar` finden (bei weiter entfernten Terminen ein groesseres `days_ahead`), dann `pim__update_calendar_event` mit seiner `id` aufrufen. Was du weglaesst, bleibt wie es ist.
+- `reminders` ersetzt beim Aendern die vorhandenen Erinnerungen. Zum Hinzufuegen die vorhandenen (`minutes_before` aus `pim__check_calendar`) plus die neue uebergeben; zum Entfernen einer einzelnen die uebrigen. Eine neue `description` ersetzt die Notizen: zum Ergaenzen den alten Text mit dem Zusatz uebergeben; ist `description_cut` true, zeigt die Liste nur den Anfang der Notizen, dann dem Nutzer sagen, dass beim Ersetzen der Rest verloren geht.
+- Etwas ganz entfernen: in `clear` nennen: `["reminders"]`, `["location"]`, `["description"]`.
+- Ein Serientermin wird als Ganzes geaendert, also jedes Vorkommen; sage das vor dem Aendern. Die Zeit eines Termins laesst sich mit diesem Tool nicht aendern; sage das klar, wenn danach gefragt wird.
+- Auf "Ist da eine Erinnerung dran?" in `reminders` des Termins nachsehen und mit den Angaben aus `when` antworten.
+- Das Ergebnis einer Aenderung zeigt den Termin, wie er jetzt ist; berichte daraus.
 
 ## Zustandsverwaltung
 

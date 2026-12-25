@@ -28,9 +28,11 @@ You have access to the following tools for managing iCloud email and calendar:
 
 - **pim__list_calendars** — List all available calendars with their names. Call this first when the user wants to create an event so you can present the calendar choices and pass the correct name.
 
-- **pim__check_calendar** — Get upcoming calendar events. Shows events for the next N days.
+- **pim__check_calendar** — Get upcoming calendar events. Shows events for the next N days. Each event carries its `id`, `location`, `description` (notes) and `reminders`: the alerts on it, each with `minutes_before` the start and the same in words (`when`). An empty `reminders` list means the event has no alert.
 
-- **pim__create_calendar_event** — Create a new calendar event. Pass a `calendar_name` (use `list_calendars` to discover valid names); only when the user has set a default calendar in the skill's settings may it be left out. ALWAYS confirm the exact start and end values, title, location, and calendar with the user before creating. For all-day events, treat end date as inclusive.
+- **pim__create_calendar_event** — Create a new calendar event. Pass a `calendar_name` (use `list_calendars` to discover valid names); only when the user has set a default calendar in the skill's settings may it be left out. `location`, `description` (notes) and `reminders` (alerts) can be set. ALWAYS confirm the exact start and end values, title, location, reminders and calendar with the user before creating. For all-day events, treat end date as inclusive.
+
+- **pim__update_calendar_event** — Change an event that exists: its reminders, location, notes or title. Pass the event's `id` from `pim__check_calendar` as `event_id` and only what is to change. ALWAYS confirm the change with the user first. See "Reminders, location and notes" below.
 
 ### Reading attachments
 
@@ -66,6 +68,21 @@ When the user wants to create a calendar event:
 1. `pim__list_calendars()` — discover available calendars
 2. Present the calendar list and event details to the user for confirmation
 3. `pim__create_calendar_event(...)` — create the event with the confirmed calendar name
+
+### Reminders, location and notes
+
+You can set reminders (alerts), a location and notes on an event, when you create it and afterwards. Never say that you cannot add a reminder, a location or notes to a calendar event.
+
+- `reminders` is a list of whole minutes before the start; each number is one alert on the user's iPhone and Mac. "15 minutes before" is `[15]`, "an hour before" `[60]`, "the day before" `[1440]`, "a week before" `[10080]`, "when it starts" `[0]`, "a day and an hour before" `[1440, 60]`.
+- An all-day event starts at 00:00 of its first day. "The day before at 9" is `[900]`, "in the morning of the day at 9" `[-540]` (a negative number is after the start), "two days before at 9" `[2340]`, "a week before at 9" `[9540]`.
+- An event has no alert unless you pass `reminders`. When the user asks to be reminded without saying when, take 15 minutes before (the day before at 09:00 for an all-day event) and say so when you confirm the event.
+- `location` is plain text: a place name or an address. `description` is the notes; it may have several lines.
+- To change an event that exists: find it with `pim__check_calendar` (use a larger `days_ahead` when it is further away), then call `pim__update_calendar_event` with its `id`. What you leave out stays as it is.
+- `reminders` on an update replaces the alerts the event has. To add one, pass the ones it has (`minutes_before` from `pim__check_calendar`) plus the new one; to drop one, pass the others. A new `description` replaces the notes: to add to them, pass the old text with the addition; when `description_cut` is true the list shows only the beginning of the notes, so tell the user that replacing them loses the rest.
+- To remove something altogether, name it in `clear`: `["reminders"]`, `["location"]`, `["description"]`.
+- A repeating event is changed as a whole, every occurrence; say so before changing it. The time of an event cannot be changed with this tool; say that plainly when asked.
+- To answer "is there a reminder on it?", look at the event's `reminders` and answer in the words of `when`.
+- The result of an update shows the event as it is now; report from it what the event has.
 
 ## State Management
 

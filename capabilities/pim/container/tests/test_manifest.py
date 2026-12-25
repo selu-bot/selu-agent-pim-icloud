@@ -64,6 +64,7 @@ class RiskClasses(unittest.TestCase):
         "list_calendars": "read",
         "check_calendar": "read",
         "create_calendar_event": "write",
+        "update_calendar_event": "write",
     }
 
     def test_every_tool_declares_its_risk(self):
@@ -90,6 +91,37 @@ class RiskClasses(unittest.TestCase):
                 self.assertTrue(texts[name]["display_name"].strip(), (language, name))
                 self.assertTrue(texts[name]["description"].strip(), (language, name))
             self.assertEqual(set(texts), set(TOOLS), language)
+
+
+class CalendarToolsSayWhatTheyCanSet(unittest.TestCase):
+    def test_reminders_place_and_notes_are_declared_where_they_can_be_set(self):
+        for name in ("create_calendar_event", "update_calendar_event"):
+            properties = TOOLS[name]["input_schema"]["properties"]
+            for field in ("location", "description", "reminders"):
+                self.assertIn(field, properties, name)
+            reminders = properties["reminders"]
+            self.assertEqual((reminders["type"], reminders["items"]["type"]), ("array", "integer"))
+            # How the usual requests are written is said where the model reads it.
+            for example in ("1440", "900", "-540", "0 = at the start"):
+                self.assertIn(example, reminders["description"], name)
+        update = TOOLS["update_calendar_event"]["input_schema"]
+        self.assertEqual(update["required"], ["event_id"])
+        self.assertEqual(update["properties"]["clear"]["items"]["enum"], list(server.caltext.CLEARABLE))
+
+    def test_changing_an_event_asks_first_in_both_languages(self):
+        for language in ("en", "de"):
+            cards = load("i18n", f"{language}.yaml")["approval"]["tools"]
+            for tool in ("pim__create_calendar_event", "pim__update_calendar_event"):
+                self.assertTrue(cards[tool]["label"].strip(), (language, tool))
+                self.assertTrue(cards[tool]["message"].strip(), (language, tool))
+
+    def test_the_instructions_say_that_reminders_can_be_set(self):
+        for parts in (("agent.md",), ("agent.de.md",), ("capabilities", "pim", "prompt.md"),
+                      ("capabilities", "pim", "prompt.de.md")):
+            with open(os.path.join(REPO, *parts), encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertIn("update_calendar_event", text, parts)
+            self.assertIn("reminders", text, parts)
 
 
 class Declaration(unittest.TestCase):

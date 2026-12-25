@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator, Optional
 from uuid import uuid4
@@ -44,6 +45,7 @@ import icalendar
 
 # Reading what is inside an attachment (get_attachment)
 import attachments
+import caltext
 import mailtext
 
 # ── Logging ──────────────────────────────────────────────────────────────────
@@ -2033,6 +2035,10 @@ def handle_list_calendars(args: dict, config: dict) -> str:
         raise visible_failure("list_calendars", e, calendar_failure) from None
 
 
+# How much of an event's note a list of events carries.
+MAX_EVENT_DESCRIPTION = 2000
+
+
 def handle_check_calendar(args: dict, config: dict) -> str:
     """Get upcoming calendar events via CalDAV."""
     try:
@@ -2134,10 +2140,14 @@ def handle_check_calendar(args: dict, config: dict) -> str:
                                 "start": start_dt.isoformat() if start_dt else "",
                                 "end": end_dt.isoformat() if end_dt else "",
                                 "location": location,
-                                "description": description[:500] if description else "",
+                                "description": description[:MAX_EVENT_DESCRIPTION] if description else "",
                                 "calendar": cal.name or "Unknown",
                                 "all_day": all_day,
+                                "reminders": caltext.reminders_of(component),
                             }
+                            if len(description) > MAX_EVENT_DESCRIPTION:
+                                # Said, so that a note is not replaced by its beginning.
+                                event_data["description_cut"] = True
                             events.append(event_data)
                 except Exception as e:
                     log.warning("check_calendar: failed to parse event: %s", e)
@@ -2205,6 +2215,7 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
     named = str(args.get("calendar_name") or "").strip()
     calendar_name = named or str(config.get("DEFAULT_CALENDAR") or "").strip()
     all_day = parse_flag(args.get("all_day"))
+    reminders = read_reminders(args.get("reminders")) or []
 
     if not summary or not start:
         raise ToolFailure("invalid_arguments", "An event needs a summary and a start.")
@@ -2317,6 +2328,8 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
         cal.add_component(event)
 
         ical_data = cal.to_ical().decode("utf-8")
+        if reminders:
+            ical_data = caltext.add_reminders(ical_data, reminders)
         log.debug("create_calendar_event: iCalendar data:\n%s", ical_data)
 
         # Save to CalDAV
@@ -2352,10 +2365,249 @@ def handle_create_calendar_event(args: dict, config: dict) -> str:
             "start": start,
             "end": end,
             "calendar": target_cal.name or "Default",
+            "location": location or "",
+            "description": description or "",
+            "reminders": [
+                {"minutes_before": minutes, "when": caltext.reminder_words(minutes, all_day)}
+                for minutes in sorted(reminders, reverse=True)
+            ],
         })
 
     except Exception as e:
         raise visible_failure("create_calendar_event", e, calendar_failure) from None
+
+
+def event_uid_of(event_id: Any) -> str:
+    """The UID in an event's id.  One occurrence of a repeating event is
+    listed as `<uid>@<its start>`; the start is not part of the UID."""
+    text = str(event_id or "").strip()
+    uid, at, start = text.rpartition("@")
+    if at and uid and re.match(r"^\d{4}-\d{2}-\d{2}(T[\d:.+\-Z]+)?$", start):
+        return uid
+    return text
+
+
+def event_address(cal: Any, uid: str) -> str:
+    """Where an event is kept when its file is named after its UID, as
+    Apple's apps and this skill name it."""
+    return str(cal.url).rstrip("/") + "/" + urllib.parse.quote(uid, safe="") + ".ics"
+
+
+def find_event(calendars: list, uid: str) -> Optional[tuple[Any, str, str, str]]:
+    """The event with this UID: its calendar, its address, its text as the
+    server holds it, and the ETag of that text.  None when no calendar has it.
+
+    iCloud does not answer a search for a UID reliably, so the address is
+    tried first; then the search; then the events of the coming year.
+    """
+    def fetch(cal: Any, address: str) -> Optional[tuple[Any, str, str, str]]:
+        response = cal.client.request(address)
+        if response.status != 200:
+            return None
+        text = response.raw
+        if uid not in caltext.uids_in(text):
+            return None
+        headers = response.headers or {}
+        return cal, address, text, headers.get("ETag") or headers.get("Etag") or ""
+
+    for cal in calendars:
+        try:
+            found = fetch(cal, event_address(cal, uid))
+        except caldav.lib.error.AuthorizationError:
+            # Refused for this calendar (one that is only subscribed to).
+            found = None
+        if found:
+            return found
+
+    for cal in calendars:
+        try:
+            found = fetch(cal, str(cal.event_by_uid(uid).url))
+        except Exception as e:
+            log.debug("update_calendar_event: no answer to the UID search in %s: %s", cal.name, e)
+            found = None
+        if found:
+            return found
+
+    now = datetime.now(timezone.utc)
+    for cal in calendars:
+        try:
+            listed = cal.date_search(
+                start=now - timedelta(days=1), end=now + timedelta(days=366), expand=False
+            )
+        except Exception as e:
+            log.warning("update_calendar_event: listing %s failed: %s", cal.name, e)
+            continue
+        for entry in listed:
+            try:
+                if uid not in caltext.uids_in(str(entry.data or "")):
+                    continue
+                found = fetch(cal, str(entry.url))
+            except Exception as e:
+                log.debug("update_calendar_event: an event of %s could not be read: %s", cal.name, e)
+                continue
+            if found:
+                return found
+    return None
+
+
+def read_reminders(value: Any) -> Optional[list[int]]:
+    try:
+        return caltext.parse_reminders(value)
+    except caltext.ReminderError as exc:
+        raise ToolFailure("invalid_reminders", str(exc)) from None
+
+
+def handle_update_calendar_event(args: dict, config: dict) -> str:
+    """Change the title, place, note or reminders of an event that exists."""
+    uid = event_uid_of(args.get("event_id") or args.get("uid"))
+    if not uid or uid.startswith("no-uid-"):
+        raise ToolFailure(
+            "invalid_arguments",
+            "Pass event_id: the id of the event as check_calendar or "
+            "create_calendar_event returned it.",
+        )
+
+    clear = args.get("clear") or []
+    if isinstance(clear, str):
+        clear = [part for part in re.split(r"[,\s\[\]\"']+", clear) if part]
+    if not isinstance(clear, list):
+        clear = []
+    clear = [str(name).strip().lower() for name in clear]
+    unknown = [name for name in clear if name not in caltext.CLEARABLE]
+    if unknown:
+        raise ToolFailure(
+            "invalid_arguments",
+            f"clear takes only: {name_list(list(caltext.CLEARABLE))}.",
+        )
+
+    # What is left out, or left empty, stays as it is: an event never loses
+    # its note because a field came along empty.
+    def given(name: str) -> Optional[str]:
+        value = args.get(name)
+        if value is None or not str(value).strip():
+            return None
+        return str(value).strip()
+
+    summary = given("summary")
+    location = given("location")
+    description = given("description")
+    reminders = read_reminders(args.get("reminders")) or None
+    for name, value in (("location", location), ("description", description), ("reminders", reminders)):
+        if name in clear:
+            if value is not None:
+                raise ToolFailure(
+                    "invalid_arguments",
+                    f"{name} is both given and named in clear. Do one of the two.",
+                )
+            if name == "location":
+                location = ""
+            elif name == "description":
+                description = ""
+            else:
+                reminders = []
+    if summary is None and location is None and description is None and reminders is None:
+        raise ToolFailure(
+            "invalid_arguments",
+            "Nothing to change. Pass summary, location, description or reminders, "
+            "or name in clear what to remove (location, description, reminders).",
+        )
+
+    named = str(args.get("calendar_name") or "").strip()
+    caldav_url = config.get("CALDAV_URL", DEFAULT_CALDAV_URL)
+    email_addr = config.get("EMAIL_ADDRESS", "")
+    password = config.get("APP_PASSWORD", "")
+    log.info("update_calendar_event: url=%s user=%s uid=%s calendar=%s clear=%s",
+             caldav_url, email_addr, uid, named, clear)
+
+    try:
+        client = caldav.DAVClient(url=caldav_url, username=email_addr, password=password)
+        calendars = client.principal().calendars()
+        if not calendars:
+            raise ToolFailure("no_calendars", "This iCloud account has no calendars.")
+        if named:
+            available = [c.name for c in calendars if c.name]
+            calendars = [c for c in calendars if c.name and named.lower() in c.name.lower()]
+            if not calendars:
+                raise unknown_calendar(named, available)
+        calendars = [c for c in calendars if event_capable(c)]
+
+        found = find_event(calendars, uid)
+        if not found:
+            raise ToolFailure(
+                "event_not_found",
+                "No event with this id was found"
+                + (f" in the calendar '{shown(named)}'" if named else "")
+                + ". Use the id of an event as check_calendar returns it; an event "
+                "further away than check_calendar's days_ahead is listed with a larger days_ahead.",
+            )
+        cal, address, text, etag = found
+
+        try:
+            changed = caltext.change_event(
+                text, uid,
+                summary=summary, location=location, description=description,
+                reminders=reminders,
+            )
+            # What goes to the server must be an event a calendar can read.
+            events = [
+                part for part in icalendar.Calendar.from_ical(changed).walk()
+                if part.name == "VEVENT" and str(part.get("UID", "")).strip() == uid
+            ]
+            if not events:
+                raise ValueError("the changed event cannot be read back")
+        except Exception as e:
+            log.error("update_calendar_event: the event could not be changed: %s\n%s",
+                      e, traceback.format_exc())
+            raise internal_failure("update_calendar_event") from None
+
+        headers = {"Content-Type": 'text/calendar; charset="utf-8"'}
+        if etag:
+            # Only when nobody changed the event since it was read.
+            headers["If-Match"] = etag
+        try:
+            response = cal.client.put(address, changed, headers)
+            status = response.status
+        except caldav.lib.error.AuthorizationError as e:
+            # The library reports 401 and 403 alike.  The account was let in
+            # a moment ago: it is this event that may not be changed.
+            log.warning("update_calendar_event: the server refused the change: %s", e)
+            status = 403
+        if status == 412:
+            raise ToolFailure(
+                "event_changed",
+                "The event was changed somewhere else at the same moment. Nothing was "
+                "written. Look at the event again and repeat the change.",
+            )
+        if status == 403:
+            raise ToolFailure(
+                "event_not_editable",
+                "iCloud does not allow changing this event: it is in a calendar that "
+                "can only be read, or it is an invitation only its organiser can change.",
+            )
+        if status not in (200, 201, 204):
+            log.error("update_calendar_event: the server answered %s: %.500s",
+                      status, getattr(response, "raw", ""))
+            raise internal_failure("update_calendar_event")
+
+        # The event itself, not an occurrence that was changed on its own.
+        event = next((e for e in events if e.get("RECURRENCE-ID") is None), events[0])
+        start_dt = getattr(event.get("DTSTART"), "dt", None)
+        log.info("update_calendar_event: success")
+        return json.dumps({
+            "ok": True,
+            "uid": uid,
+            "summary": str(event.get("SUMMARY", "")),
+            "start": start_dt.isoformat() if start_dt else "",
+            "calendar": cal.name or "Default",
+            "location": str(event.get("LOCATION", "")),
+            "description": str(event.get("DESCRIPTION", "")),
+            "reminders": caltext.reminders_of(event),
+            # A repeating event is changed as a whole.
+            "repeats": event.get("RRULE") is not None or len(events) > 1,
+        })
+
+    except Exception as e:
+        raise visible_failure("update_calendar_event", e, calendar_failure) from None
 
 
 # ── gRPC Servicer ────────────────────────────────────────────────────────────
@@ -2451,6 +2703,8 @@ class PimCapabilityServicer(capability_pb2_grpc.CapabilityServicer):
                     result = handle_check_calendar(args, config)
                 elif tool_name == "create_calendar_event":
                     result = handle_create_calendar_event(args, config)
+                elif tool_name == "update_calendar_event":
+                    result = handle_update_calendar_event(args, config)
                 else:
                     raise ToolFailure("unknown_tool", "The requested tool is not available.")
             finally:
