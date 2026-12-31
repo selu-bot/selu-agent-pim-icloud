@@ -1,6 +1,8 @@
 #!/bin/sh
 # Run the capability's tests inside its own image: the same Python and the
-# same libraries it runs with.  Nothing here talks to a real account.
+# same libraries it runs with.  Nothing here talks to a real account:
+# IMAP, SMTP, the calendar and Selu's proxy are stand-ins inside the test
+# process, and the tests refuse any connection that leaves it.
 #
 #   scripts/test.sh              build the image, run every test
 #   scripts/test.sh tests.test_mail   run one module (arguments go to unittest)

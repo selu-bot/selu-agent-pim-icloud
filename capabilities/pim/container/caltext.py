@@ -1,5 +1,6 @@
-"""The text of a calendar event (iCalendar, RFC 5545): its reminders, and
-changing an event that is already on the server.
+"""The text of a calendar event (iCalendar, RFC 5545): its reminders,
+changing an event that is already on the server, and taking one occurrence
+out of a repeating event.
 
 An event is changed in its own text.  Only the lines that are asked for are
 replaced; every other line goes back to the server as it came: the
@@ -10,8 +11,11 @@ touched, and whatever Apple's own apps keep in the event.
 import math
 import re
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, Union
 from uuid import uuid4
+
+import icalendar
+import recurring_ical_events
 
 # Apple Calendar offers two alerts per event and keeps more when it is
 # handed more; a handful is plenty for a person.
@@ -509,3 +513,336 @@ def add_reminders(text: str, reminders: list[int]) -> str:
                 result.extend(alarm_lines(minutes))
         result.append(line)
     return write_lines(result)
+
+
+# ── A repeating event and its occurrences ────────────────────────────────────
+#
+# Deleting needs to know what an event is before anything goes: whether it
+# repeats, which occurrence a date means, and what the event's text is with
+# that one occurrence taken out.
+
+When = Union[date, datetime]
+
+
+def read_when(value: Any) -> Optional[When]:
+    """A start as `check_calendar` lists it (`2027-01-12`,
+    `2027-01-12T18:00:00+01:00`), as a date or a time.  None when it is
+    neither."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            return date.fromisoformat(text)
+        return datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def same_start(one: When, other: When) -> bool:
+    """Whether two starts are the same moment.  A day stands for whatever
+    starts on it; a time without a zone is the time on the wall."""
+    one_is_day = not isinstance(one, datetime)
+    other_is_day = not isinstance(other, datetime)
+    if one_is_day and other_is_day:
+        return one == other
+    if one_is_day or other_is_day:
+        day, moment = (one, other) if one_is_day else (other, one)
+        return moment.date() == day
+    if (one.tzinfo is None) == (other.tzinfo is None):
+        return one == other
+    aware, naive = (one, other) if one.tzinfo is not None else (other, one)
+    return (
+        aware.replace(tzinfo=None) == naive
+        or aware.astimezone(timezone.utc).replace(tzinfo=None) == naive
+    )
+
+
+def more_exact(one: When, other: When) -> When:
+    """Of two ways to write one start, the one that says more: a moment
+    with its zone before a time on the wall, a time before a day."""
+    def exactness(value: When) -> int:
+        if not isinstance(value, datetime):
+            return 0
+        return 1 if value.tzinfo is None else 2
+    return other if exactness(other) > exactness(one) else one
+
+
+def day_of(value: When) -> date:
+    return value.date() if isinstance(value, datetime) else value
+
+
+def start_of(component: Any) -> Optional[When]:
+    return getattr(component.get("DTSTART"), "dt", None)
+
+
+def when_text(value: Optional[When]) -> str:
+    return value.isoformat() if value is not None else ""
+
+
+FREQUENCIES = {"DAILY": "day", "WEEKLY": "week", "MONTHLY": "month", "YEARLY": "year"}
+
+
+def rule_words(rule: Any) -> str:
+    """A repetition rule in words, as far as words are certain: how often,
+    and when it ends.  The rest (which weekdays) is in the occurrences."""
+    if rule is None:
+        return "on several dates"
+
+    def first(name: str) -> Any:
+        value = rule.get(name)
+        return value[0] if isinstance(value, list) and value else value
+
+    unit = FREQUENCIES.get(str(first("FREQ") or "").upper())
+    if unit is None:
+        return "repeatedly"
+    try:
+        interval = int(first("INTERVAL") or 1)
+    except (TypeError, ValueError):
+        interval = 1
+    words = f"every {unit}" if interval == 1 else f"every {interval} {unit}s"
+    until, count = first("UNTIL"), first("COUNT")
+    if until is not None:
+        words += f" until {until.date().isoformat() if isinstance(until, datetime) else until.isoformat()}"
+    elif count is not None:
+        words += f", {count} times in all"
+    else:
+        words += " with no end"
+    return words
+
+
+class NotOneDate(ValueError):
+    """A start that more than one occurrence fits: a day on which the
+    event takes place twice, or a time on the wall that is two moments."""
+
+    def __init__(self, starts: list[str]) -> None:
+        super().__init__("more than one occurrence starts then")
+        self.starts = starts
+
+
+class ChangedWithLaterDates(ValueError):
+    """The occurrence was changed together with every date after it
+    (RANGE=THISANDFUTURE): taking it out alone would change those too."""
+
+
+class NotTakenOutCleanly(ValueError):
+    """Read again, the text without the date is not the event minus that
+    one date: the date is still there, or another one went or moved."""
+
+
+# How far around a date the other dates are compared before and after it
+# is taken out.
+COMPARED_DAYS = 400
+
+
+class Series:
+    """What a calendar text holds under one UID: the event itself and, for
+    a repeating event, the occurrences that were changed on their own."""
+
+    def __init__(self, text: str, uid: str) -> None:
+        self.text = text
+        self.uid = uid
+        self.calendar = icalendar.Calendar.from_ical(text)
+        # Every VEVENT of the text, in the order it is written in.
+        self._all = [part for part in self.calendar.subcomponents if part.name == "VEVENT"]
+        self.events = [part for part in self._all if str(part.get("UID", "")).strip() == uid]
+        if not self.events:
+            raise ValueError("the event is not in the text")
+        # The event itself; an invitation to one date of someone else's
+        # series comes without it.
+        self.master = next((part for part in self.events if part.get("RECURRENCE-ID") is None), None)
+        self.shown = self.master if self.master is not None else self.events[0]
+        self.repeats = len(self.events) > 1 or (
+            self.master is not None
+            and (self.master.get("RRULE") is not None or self.master.get("RDATE") is not None)
+        )
+
+    @property
+    def summary(self) -> str:
+        return str(self.shown.get("SUMMARY", ""))
+
+    @property
+    def start(self) -> Optional[When]:
+        return start_of(self.shown)
+
+    @property
+    def all_day(self) -> bool:
+        return self.start is not None and not isinstance(self.start, datetime)
+
+    @property
+    def invited(self) -> int:
+        """How many people the event was sent to."""
+        attendees = self.shown.get("ATTENDEE") or []
+        return len(attendees) if isinstance(attendees, list) else 1
+
+    @property
+    def rule(self) -> str:
+        return rule_words(self.master.get("RRULE") if self.master is not None else None)
+
+    def _occurrences(self, query: Iterable[Any]) -> Iterable[Any]:
+        for found in query:
+            if str(found.get("UID", "")).strip() == self.uid and start_of(found) is not None:
+                yield found
+
+    def occurrence(self, when: When) -> Optional[Any]:
+        """The occurrence that starts at `when`, as it takes place: one
+        that was moved is found at where it was moved to.  None when the
+        event does not take place then.
+
+        NotOneDate when `when` fits more than one: which of them is meant
+        is never guessed.
+        """
+        day = day_of(when)
+        around = recurring_ical_events.of(self.calendar).between(
+            day - timedelta(days=1), day + timedelta(days=2)
+        )
+        fitting = [found for found in self._occurrences(around) if same_start(start_of(found), when)]
+        if len({when_text(start_of(found)) for found in fitting}) > 1:
+            raise NotOneDate(sorted({when_text(start_of(found)) for found in fitting}))
+        return fitting[0] if fitting else None
+
+    def starts_around(self, when: When) -> list[str]:
+        """Every start within COMPARED_DAYS of a date, in order."""
+        day = day_of(when)
+        try:
+            earliest = day - timedelta(days=COMPARED_DAYS)
+            latest = day + timedelta(days=COMPARED_DAYS)
+        except OverflowError:
+            return []
+        return sorted(
+            when_text(start_of(found))
+            for found in self._occurrences(recurring_ical_events.of(self.calendar).between(earliest, latest))
+        )
+
+    def takes_place(self) -> bool:
+        """Whether the event has any date at all, however long ago."""
+        days = [day_of(start_of(part)) for part in self.events if start_of(part) is not None]
+        earliest = min([date(1900, 1, 2), *days]) - timedelta(days=1)
+        every = recurring_ical_events.of(self.calendar).after(earliest)
+        return next(iter(self._occurrences(every)), None) is not None
+
+    def coming(self, count: int = 3, now: Optional[datetime] = None) -> list[str]:
+        """The starts of the next occurrences."""
+        now = now or datetime.now(timezone.utc)
+        starts: list[str] = []
+        for found in self._occurrences(recurring_ical_events.of(self.calendar).after(now)):
+            starts.append(when_text(start_of(found)))
+            if len(starts) >= count:
+                break
+        return starts
+
+    def without(self, occurrence: Any, now: Optional[datetime] = None) -> Optional[str]:
+        """The text with one occurrence taken out: the date is excluded
+        from the repetition (EXDATE), and what was changed for that date
+        alone goes with it.  Every other line stays as it was written.
+
+        None when nothing would be left of the event: then it is the whole
+        event that goes.
+        """
+        which = getattr(occurrence.get("RECURRENCE-ID"), "dt", None) or start_of(occurrence)
+        stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        lines = read_lines(self.text)
+        result: list[Line] = []
+        index = depth = number = 0
+        left = 0
+        while index < len(lines):
+            line = lines[index]
+            if line.name == "BEGIN" and line.value.strip().upper() == "VEVENT" and depth == 1:
+                end = block_end(lines, index)
+                block = lines[index:end + 1]
+                parsed = self._all[number] if number < len(self._all) else None
+                number += 1
+                index = end + 1
+                if parsed is None or str(parsed.get("UID", "")).strip() != self.uid:
+                    result.extend(block)
+                    continue
+                changed_alone = getattr(parsed.get("RECURRENCE-ID"), "dt", None)
+                if changed_alone is not None:
+                    if same_start(changed_alone, which):
+                        if getattr(parsed.get("RECURRENCE-ID"), "params", {}).get("RANGE"):
+                            raise ChangedWithLaterDates("the date was changed together with the dates after it")
+                        continue
+                    result.extend(block)
+                else:
+                    result.extend(excluding(block, start_of(parsed), which, stamp))
+                left += 1
+                continue
+            if line.name == "BEGIN":
+                depth += 1
+            elif line.name == "END":
+                depth -= 1
+            result.append(line)
+            index += 1
+        if not left:
+            return None
+        text = write_lines(result)
+        # Read back: what goes to the server must be an event a calendar
+        # can read, and one that still takes place at least once.
+        after = Series(text, self.uid)
+        gone = start_of(occurrence)
+        if after.occurrence(gone) is not None:
+            raise NotTakenOutCleanly("the date is still there after it was taken out")
+        # And every other date is where it was: one date goes, no more.
+        expected = self.starts_around(gone)
+        if when_text(gone) in expected:
+            expected.remove(when_text(gone))
+        if after.starts_around(gone) != expected:
+            raise NotTakenOutCleanly("other dates changed when the date was taken out")
+        if not after.takes_place():
+            return None
+        return text
+
+
+def excluding(block: list[Line], start: Optional[When], which: When, stamp: str) -> list[Line]:
+    """The lines of a repeating event with one more date it does not take
+    place on, written the way the event writes its own start."""
+    own: list[int] = []
+    depth = 0
+    for position, line in enumerate(block):
+        if line.name == "BEGIN":
+            depth += 1
+        elif line.name == "END":
+            depth -= 1
+        elif depth == 1:
+            own.append(position)
+    start_line = next((block[position] for position in own if block[position].name == "DTSTART"), None)
+    head = start_line.text[: len(start_line.text) - len(start_line.value) - 1] if start_line else ""
+    zone = re.search(r'(?i);TZID=("[^"]*"|[^;:]*)', head)
+    if not isinstance(start, datetime):
+        day = which.date() if isinstance(which, datetime) else which
+        excluded = f"EXDATE;VALUE=DATE:{day:%Y%m%d}"
+    else:
+        if not isinstance(which, datetime):
+            which = datetime.combine(which, start.timetz())
+        if zone and (start.tzinfo is None or which.tzinfo is None):
+            # A zone by a name nobody here knows, or a date written without
+            # one: the time on the wall, in the zone the start names.
+            if which.tzinfo is not None:
+                raise ValueError("the zone of the event is not known")
+            excluded = f"EXDATE;TZID={zone.group(1)}:{which:%Y%m%dT%H%M%S}"
+        elif start.tzinfo is None or which.tzinfo is None:
+            excluded = f"EXDATE:{which.replace(tzinfo=None):%Y%m%dT%H%M%S}"
+        elif zone:
+            excluded = f"EXDATE;TZID={zone.group(1)}:{which.astimezone(start.tzinfo):%Y%m%dT%H%M%S}"
+        else:
+            excluded = f"EXDATE:{which.astimezone(timezone.utc):%Y%m%dT%H%M%SZ}"
+
+    # After the dates that are excluded already, else after the rule, else
+    # after the start.
+    after = None
+    for name in ("EXDATE", "RRULE", "DTSTART"):
+        places = [position for position in own if block[position].name == name]
+        if places:
+            after = places[-1]
+            break
+    added = [Line(excluded)]
+    if not any(block[position].name == "LAST-MODIFIED" for position in own):
+        added.append(Line(f"LAST-MODIFIED:{stamp}"))
+    result: list[Line] = []
+    for position, line in enumerate(block):
+        if position in own and line.name == "LAST-MODIFIED":
+            line = Line(f"LAST-MODIFIED:{stamp}")
+        result.append(line)
+        if position == (after if after is not None else 0):
+            result.extend(added)
+    return result

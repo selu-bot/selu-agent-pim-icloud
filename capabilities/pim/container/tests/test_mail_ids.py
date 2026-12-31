@@ -176,20 +176,29 @@ class NotAnotherMail(Account):
         self.assertEqual(self.fake.logins, 0)
 
     def test_a_folder_in_the_id_that_does_not_exist_is_answered_with_the_folders_there_are(self):
-        available = ", ".join(["INBOX", *FOLDERS])
+        # The folders are named as a person reads them: "Entwürfe", not
+        # the form IMAP writes it in.
+        available = "INBOX, Archive, Sent Messages, Entwürfe, Work/2026, a_b:c 1:2"
         self.assertEqual(
             self.error("get_email", email_id="Nope:501:1"),
             f"unknown_folder: The mailbox folder 'Nope' does not exist. Available folders: {available}.",
         )
-        # A folder name that IMAP cannot even be asked for.
         self.assertEqual(
-            self.error("get_email", email_id=server.mail_id("Entwürfe", "503", "1")),
-            f"unknown_folder: The mailbox folder 'Entwürfe' does not exist. Available folders: {available}.",
+            self.error("check_email", folder="Entwurf"),
+            f"unknown_folder: The mailbox folder 'Entwurf' does not exist. Available folders: {available}.",
         )
-        self.assertEqual(
-            self.error("check_email", folder="Entwürfe"),
-            f"unknown_folder: The mailbox folder 'Entwürfe' does not exist. Available folders: {available}.",
-        )
+
+    def test_a_folder_with_an_umlaut_is_opened_by_the_name_a_person_reads(self):
+        # German mailboxes have "Entwürfe" and "Gelöscht"; IMAP writes them
+        # in a form of its own, which nobody types.
+        listed = self.result("check_email", folder="Entwürfe")["emails"]
+        self.assertEqual(len(listed), 2)
+        for item in listed:
+            mail = self.result("get_email", email_id=item["id"])
+            self.assertTrue(mail["subject"].startswith("Entw"))
+            self.assertEqual(mail["id"], item["id"])
+        found = self.result("search_emails", folder="Entwürfe", subject="mail 2")["emails"]
+        self.assertEqual(len(found), 1)
 
     def test_a_uid_that_is_only_in_another_folder_is_not_found(self):
         # The inbox has a mail with UID 3; the archive does not.

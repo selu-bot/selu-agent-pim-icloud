@@ -65,6 +65,7 @@ class RiskClasses(unittest.TestCase):
         "check_calendar": "read",
         "create_calendar_event": "write",
         "update_calendar_event": "write",
+        "delete_calendar_event": "destructive",
     }
 
     def test_every_tool_declares_its_risk(self):

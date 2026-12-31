@@ -2,15 +2,16 @@
 
 Mail (IMAP/SMTP) and calendar (CalDAV) of an iCloud account for a Selu:
 check, read, search and send mail, read what is inside attachments, watch
-the inbox, list calendars, read and create events.
+the inbox, list calendars, read, create, change and delete events.
 
 - `agent.yaml`, `agent.md`, `agent.de.md` — the agent and its instructions
 - `capabilities/pim/manifest.yaml` — the tools, credentials, limits and the
   proactivity declaration
 - `capabilities/pim/prompt.md`, `prompt.de.md` — the tool reference the Selu reads
 - `capabilities/pim/container/` — the capability: `server.py` (gRPC server
-  and tools), `mailtext.py` (the text and links of a mail), `attachments.py`
-  (reading files), `tests/`
+  and tools), `net.py` (reaching the mail servers), `mailtext.py` (the text
+  and links of a mail), `attachments.py` (reading files), `caltext.py`
+  (changing an event, taking one date out of a repeating event), `tests/`
 - `i18n/` — names and descriptions in English and German
 
 ## Tools
@@ -27,10 +28,39 @@ the inbox, list calendars, read and create events.
 | `check_calendar` | read | Upcoming events, each with location, notes and reminders |
 | `create_calendar_event` | write | Creates an event, with location, notes and reminders (asks first) |
 | `update_calendar_event` | write | Changes the reminders, location, notes or title of an event (asks first) |
+| `delete_calendar_event` | destructive | Deletes an event, or one date of a repeating event (asks every time, names the event) |
 
 A mail's id is `<folder>:<UIDVALIDITY>:<UID>` (for example
 `INBOX:1700000000:4521`): the lists hand it out, `get_email` and
 `get_attachment` take it as `email_id`.
+
+## How it reaches the servers
+
+A container in Selu is meant to have no route of its own to the internet:
+everything goes through Selu's proxy, which lets through what the manifest
+allows (`network.hosts`) and writes down each connection. The calendar
+(HTTPS) finds the proxy by itself. IMAP and SMTP are opened through the
+same proxy (`net.py`, CONNECT), and TLS is spoken inside the tunnel with
+the server's certificate checked: TLS from the first byte to
+`imap.mail.me.com:993`, STARTTLS before the login to `smtp.mail.me.com:587`.
+Both are in the manifest's list, so nothing has to be set up. A proxy that
+says no, or cannot be used, is never worked around.
+
+This works the same on Selu 1.0.1 and 1.1.0: their proxy is the same code,
+and it tunnels any port the list names. Up to 0.7.0 the skill opened IMAP
+and SMTP without the proxy, which only worked where the container had a
+direct route after all (Docker Desktop gives it one).
+
+`IMAP_SERVER` and `SMTP_SERVER` are system settings for a server other than
+iCloud's. Such a server is not in the manifest: an administrator adds it
+under System → Skills → iCloud Assistant → "Advanced: addresses this skill
+may reach". Until then the tools answer `host_not_allowed` and say so.
+
+A folder is opened by the name a person reads (`Entwürfe`); IMAP's own
+spelling of it (`Entw&APw-rfe`) is used on the wire and never shown. A
+search word with an umlaut is sent as UTF-8, and a quotation mark in a
+search is part of the words. A password that is not plain ASCII is sent as
+the UTF-8 it is. The calendar server gets 30 seconds for each answer.
 
 ## What a mail says
 
@@ -202,7 +232,10 @@ scans and pictures are answered with a sentence instead of text.
 `check_calendar` returns for each event `id`, `uid`, `summary`, `start`,
 `end`, `all_day`, `calendar`, `status`, `attendees`, `location`,
 `description` (the first 2000 characters; `description_cut: true` when there
-is more) and `reminders`.
+is more), `reminders` and `repeats` (true for one date of a repeating
+event). A calendar that could not be read is never passed over: it is named
+in `calendars_not_read` with the reason, and `note` says that its events
+are missing. When no calendar answers, the call fails.
 
 A reminder is an alert at a number of minutes before the start:
 
@@ -238,6 +271,65 @@ or empty stays as it is; `reminders` replaces the alerts the event has.
 - An invitation from someone else takes reminders; iCloud may refuse a new
   title or place for it (`event_not_editable`).
 
+### Deleting an event
+
+`delete_calendar_event` deletes an event, or one date of a repeating event.
+What is deleted is gone; there is nothing to take it back with. Its risk
+class is `destructive`: Selu asks the person every time, never offers "just
+do it from now on" for it, and a spoken yes is not enough.
+
+| Argument | | |
+| --- | --- | --- |
+| `event_id` | required | the event's `id` from `check_calendar` |
+| `summary` | required | its title, as listed |
+| `start` | required | its start, as listed; for a repeating event the start of the date that is meant |
+| `calendar_name` | optional | the calendar it is in; without it every calendar is looked through |
+| `scope` | repeating events only | `this_occurrence`: only the date in `start`. `whole_series`: every date |
+
+- **What the person is asked.** Selu shows a sentence the model writes
+  (`_approval_message`; Selu cuts it after 80 bytes) and, under "Details",
+  the call's arguments. The tool description and the prompts tell the model
+  to name title, date and time, and calendar in that sentence. The skill
+  cannot write the sentence itself, so it makes the arguments carry the
+  same: `summary` and `start` are required, and nothing is deleted unless
+  the event on the server has that title and starts then (`event_mismatch`).
+  An event is never deleted under another event's name: an event without a
+  title is named by an empty `summary`, and a whole series by its own title,
+  not by that of one of its dates. The start in the `event_id` of a
+  repeating event's entry is the exact one; a `start` that fits more than
+  one date (a day on which the event takes place twice) deletes nothing
+  (`start_not_exact`).
+- **A repeating event** (`repeats: true` in `check_calendar`) is not deleted
+  without `scope`: the answer (`scope_required`) says what the event is, how
+  it repeats and its next dates, so that the model can ask. `this_occurrence`
+  writes the event back with that date excluded (`EXDATE`, in the form the
+  event writes its own start) and without what was changed for that date
+  alone; every other line stays as it was. A date the event does not take
+  place on is refused (`occurrence_not_found`). When the last date goes, the
+  event goes. `whole_series` removes the event with every date, past and
+  coming; the tool never chooses it by itself.
+- **One date and no other.** Before the changed series is written it is
+  read again: the date must be gone and every other date within 400 days
+  must be where it was. If not, nothing is written
+  (`occurrence_not_deletable`); the same when the date was changed together
+  with every later one (`RANGE=THISANDFUTURE`).
+- It is sent with `If-Match`: an event changed elsewhere in the same moment
+  is not deleted (`event_changed`). A server that gives no ETag is asked for
+  the event again right before, and the text must be the same.
+- **Afterwards the event is looked for once more.** A server that answers
+  yes while the event is still there (one that sends the request on, for
+  example) gets `delete_not_confirmed` instead of a result.
+- **When nothing was deleted** the answer is an error with a sentence of its
+  own, never a result — Selu writes a result down as done: `event_not_found`,
+  `event_not_deletable` (a calendar that can only be read: subscribed, or
+  shared without the right to change it; or an invitation only its organiser
+  can remove), `delete_refused` (the server answered with an error; the
+  sentence carries its status), `calendar_required` (the id is in more than
+  one calendar), `calendar_unavailable`.
+- The result says what went: `deleted` is `event`, `occurrence` or `series`,
+  with `summary`, `start`, `calendar` and a `message`; `invited` when other
+  people were on the event, since the calendar server may tell them.
+
 ## Tests
 
 ```sh
@@ -245,9 +337,12 @@ scripts/test.sh                          # builds the image, runs every test in 
 scripts/test.sh tests.test_attachments   # one module
 ```
 
-Nothing talks to a real account: mail goes to an IMAP server inside the test
-process, the calendar to stand-ins and a small calendar server inside the
-test process, and the sample files are made by
+Nothing talks to a real account. IMAP, SMTP, the calendar and Selu's proxy
+are stand-ins inside the test process; the mail stand-ins sit where
+iCloud's servers would (reached through the proxy under iCloud's server
+names, with a certificate made out to those names), so the capability's own
+connection code runs unchanged. A connection that would leave the machine
+is refused by the tests themselves. The sample files are made by
 `tests/samples.py`.
 
 ## Release

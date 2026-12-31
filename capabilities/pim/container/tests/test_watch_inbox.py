@@ -351,8 +351,8 @@ class OverTls(ListenerTest):
         trusting.check_hostname = False
         trusting.verify_mode = ssl.CERT_NONE
         port = self.fake.port
-        self.addCleanup(setattr, server, "open_imap", server.open_imap)
-        server.open_imap = lambda host, _port: imaplib.IMAP4_SSL(
+        self.addCleanup(setattr, server.net, "open_imap", server.net.open_imap)
+        server.net.open_imap = lambda host, _port, security=None: imaplib.IMAP4_SSL(
             "127.0.0.1", port, ssl_context=trusting, timeout=10
         )
 

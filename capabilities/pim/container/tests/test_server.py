@@ -14,23 +14,19 @@ class FakeSmtp:
     quit_exception = None
     last = None
 
-    def __init__(self, host, port, timeout):
+    def __init__(self, host, port, security):
+        # What the capability asked for: the server for outgoing mail, its
+        # port, and how the connection is encrypted.
         self.host = host
         self.port = port
-        self.timeout = timeout
+        self.security = security
         self.message = None
         self.recipients = None
-        self.tls_context = None
-        self.ehlo_count = 0
+        self.login_name = None
         FakeSmtp.last = self
 
-    def ehlo(self):
-        self.ehlo_count += 1
-
-    def starttls(self, context):
-        self.tls_context = context
-
     def login(self, email_address, password):
+        self.login_name = email_address
         if self.login_exception:
             raise self.login_exception
 
@@ -97,17 +93,13 @@ class SendEmailTests(unittest.TestCase):
         }
         self.artifacts = {}
         self.lock = threading.Lock()
-        self.tls_context = object()
         self.imap = FakeImapManager()
-        self.smtp_patch = mock.patch.object(server.smtplib, "SMTP", FakeSmtp)
-        self.tls_patch = mock.patch.object(
-            server.ssl, "create_default_context", return_value=self.tls_context
-        )
+        # The connection to the server for outgoing mail is a stand-in; how
+        # the real one is made and encrypted is tried in test_net.
+        self.smtp_patch = mock.patch.object(server.net, "open_smtp", FakeSmtp)
         self.smtp_patch.start()
-        self.tls_patch.start()
 
     def tearDown(self):
-        self.tls_patch.stop()
         self.smtp_patch.stop()
 
     def send(self, args=None):
@@ -121,7 +113,7 @@ class SendEmailTests(unittest.TestCase):
             )
         )
 
-    def test_full_acceptance_has_stable_headers_and_tls(self):
+    def test_full_acceptance_has_stable_headers_and_goes_to_icloud_s_server(self):
         result = self.send()
 
         self.assertTrue(result["ok"])
@@ -132,9 +124,11 @@ class SendEmailTests(unittest.TestCase):
             ["jane@example.com", "john@example.com"],
         )
         self.assertRegex(result["message_id"], r"^<[^<>]+@icloud\.com>$")
-        self.assertEqual(FakeSmtp.last.timeout, server.NETWORK_TIMEOUT_SECONDS)
-        self.assertIs(FakeSmtp.last.tls_context, self.tls_context)
-        self.assertEqual(FakeSmtp.last.ehlo_count, 2)
+        self.assertEqual(
+            (FakeSmtp.last.host, FakeSmtp.last.port, FakeSmtp.last.security),
+            ("smtp.mail.me.com", 587, server.net.STARTTLS),
+        )
+        self.assertEqual(FakeSmtp.last.login_name, "sender@icloud.com")
         self.assertEqual(FakeSmtp.last.message["Message-ID"], result["message_id"])
         self.assertTrue(FakeSmtp.last.message["Date"])
 

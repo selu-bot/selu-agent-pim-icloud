@@ -36,6 +36,9 @@ capabilities:
       update_calendar_event:
         display_name: Change calendar event
         description: Change the reminders, location, notes or title of an existing calendar event after user confirmation.
+      delete_calendar_event:
+        display_name: Delete calendar event
+        description: Delete a calendar event, or one date of a repeating event, after you have agreed. What is deleted cannot be brought back.
     credentials:
       EMAIL_ADDRESS:
         label: "iCloud email address"
@@ -67,3 +70,6 @@ approval:
     pim__update_calendar_event:
       label: Change calendar event
       message: I want to change this calendar event for you.
+    pim__delete_calendar_event:
+      label: Delete calendar event
+      message: I want to delete this calendar event for you. It cannot be brought back.

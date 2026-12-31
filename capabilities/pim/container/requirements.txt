@@ -2,6 +2,8 @@ grpcio==1.70.0
 protobuf==5.29.3
 caldav==1.4.0
 icalendar==6.1.0
+# The occurrences of a repeating event (the calendar library uses it too).
+recurring-ical-events==3.10.3
 # Reading attachments: PDF text and pages (pdfium), Excel workbooks.
 pypdfium2==5.16.0
 openpyxl==3.1.5

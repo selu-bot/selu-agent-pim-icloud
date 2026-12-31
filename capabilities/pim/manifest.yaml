@@ -219,9 +219,12 @@ tools:
     description: >
       Get upcoming calendar events. Returns events sorted by start time
       including title, time, location, description and reminders. Each
-      event's id is what update_calendar_event takes. reminders lists the
-      alerts on an event: minutes_before the start and the same in words
-      (when); an empty list means the event has no alert.
+      event's id is what update_calendar_event and delete_calendar_event
+      take. reminders lists the alerts on an event: minutes_before the start
+      and the same in words (when); an empty list means the event has no
+      alert. repeats is true for one date of a repeating event. When a
+      calendar could not be read, calendars_not_read names it and why, and
+      its events are missing from the list: say so.
     input_schema:
       type: object
       properties:
@@ -319,6 +322,53 @@ tools:
       required:
         - event_id
     risk: write
+    recommended_policy: ask
+
+  - name: delete_calendar_event
+    description: >
+      Delete an event from the calendar, or one date of a repeating event.
+      What is deleted cannot be brought back. Find the event with
+      check_calendar first and pass its id, its title (summary), its start
+      and its calendar exactly as listed there: they are what the person is
+      asked to approve, and nothing is deleted unless the event on the
+      server has that title and that start. The person is always asked
+      first. Write the question (_approval_message) so that it names the
+      event's title, its date and time and its calendar and, for a
+      repeating event, whether one date or the whole series goes - in at
+      most 75 characters: shorten a long title, never the date. For a
+      repeating event (repeats is true in check_calendar) scope is
+      required: this_occurrence deletes only the date passed in start and
+      the series goes on; whole_series deletes every date, past and coming.
+      Never pass whole_series unless the person said that the whole series
+      is to go; when it is not clear which is meant, ask before calling.
+      Without scope a repeating event is not deleted and the answer says
+      what was found, so that you can ask. Whenever nothing was deleted the
+      answer is an error that says why: the event was not found, the
+      calendar can only be read, or the server refused.
+    input_schema:
+      type: object
+      properties:
+        event_id:
+          type: string
+          description: "The id of the event, exactly as check_calendar returned it"
+        summary:
+          type: string
+          description: "The title of the event, exactly as check_calendar lists it. Nothing is deleted when the event has another title."
+        start:
+          type: string
+          description: "The start of the event, exactly as check_calendar lists it (e.g. 2026-03-15T14:00:00+01:00, or 2026-03-15 for an all-day event). For a repeating event: the start of the date that is meant. Nothing is deleted when the event does not start then."
+        calendar_name:
+          type: string
+          description: "The calendar the event is in, as check_calendar named it. Pass it, so that the person sees which calendar the event goes from; without it every calendar is looked through."
+        scope:
+          type: string
+          enum: [this_occurrence, whole_series]
+          description: "Only for a repeating event, and required there: this_occurrence = only the date in start, whole_series = every date of the event. Leave out for an event that does not repeat."
+      required:
+        - event_id
+        - summary
+        - start
+    risk: destructive
     recommended_policy: ask
 
 network:

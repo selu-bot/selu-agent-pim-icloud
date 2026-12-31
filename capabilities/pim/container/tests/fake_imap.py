@@ -1,14 +1,18 @@
 """A small IMAP server that lives inside the test process.
 
-It speaks just enough IMAP for the mail tools: LOGIN, LIST, EXAMINE, SEARCH,
-FETCH (headers and whole mails), IDLE, NOOP and LOGOUT, over a plain local
-socket.  A mail keeps its UID for good; its sequence number is its place in
+It speaks just enough IMAP for the mail tools: LOGIN, AUTHENTICATE PLAIN,
+STARTTLS, LIST, EXAMINE, SEARCH, FETCH (headers and whole mails), APPEND,
+IDLE, NOOP and LOGOUT, over a plain local socket or an encrypted one.  A mail keeps its UID for good; its sequence number is its place in
 the folder and moves up when a mail before it is removed.  An account can
 have several folders; each counts its own UIDs.  The
 tests point the capability at it, so the real imaplib code runs and no
 real mailbox is ever touched.
 """
 
+import base64
+import email
+import email.header
+import email.utils
 import select
 import re
 import socket
@@ -24,6 +28,13 @@ def header(
     date: str = "Thu, 17 Dec 2026 10:00:00 +0100",
     extra: str = "",
 ) -> bytes:
+    # Words that are not plain ASCII travel in a header in a form of their
+    # own (RFC 2047), as every mail program writes them.
+    name, address = email.utils.parseaddr(sender)
+    if not sender.isascii():
+        sender = email.utils.formataddr((name, address), charset="utf-8")
+    if not subject.isascii():
+        subject = email.header.Header(subject, "utf-8").encode()
     lines = [f"From: {sender}", "To: me@icloud.example", f"Subject: {subject}", f"Date: {date}"]
     if message_id:
         lines.append(f"Message-ID: {message_id}")
@@ -113,6 +124,29 @@ class FakeImapServer:
         self.send_uidnext = send_uidnext
         self.flags_after_literal = flags_after_literal
         self.refuse_login = False
+        # What the server says when it refuses a sign-in, as providers word
+        # it ("IMAP access is disabled", ...).
+        self.refusal = "[AUTHENTICATIONFAILED] wrong password"
+        # The password that is let in.  None: any.
+        self.password: Optional[str] = None
+        # Every sign-in as (how, user, password).
+        self.sign_ins: list[tuple[str, str, str]] = []
+        # An ssl.SSLContext: the connection starts unencrypted and is
+        # upgraded when the client asks for it (STARTTLS, port 143).
+        self.starttls = None
+        # Whether each sign-in came over an encrypted connection.
+        self.signed_in_encrypted: list[bool] = []
+        # The lines LIST answers with, as a server writes them.  None: one
+        # plain line per folder.
+        self.listing: Optional[list[str]] = None
+        # Mails a client stored (APPEND), as (folder, mail).
+        self.appended: list[tuple[str, bytes]] = []
+        # Folders that take no mail.
+        self.no_append: set[str] = set()
+        # Whether a search may name a charset (CHARSET UTF-8).
+        self.searches_utf8 = True
+        # Every search as its words.
+        self.searches: list[list] = []
         # Ways a server can answer a FETCH that the capability must cope with:
         # a whole mail asked for by UID comes back without its text,
         self.unreadable_uid_bodies = False
@@ -204,13 +238,26 @@ class FakeImapServer:
         reader = connection.makefile("rb")
         send = connection.sendall
         selected = self.mailbox
+        encrypted = self.tls is not None
         try:
             send(b"* OK fake IMAP ready\r\n")
             while True:
                 line = reader.readline()
                 if not line:
                     return
-                tag, _, rest = line.decode().strip().partition(" ")
+                # What a client sends as bytes of their own (a literal): it
+                # is told to go on, and the bytes take the literal's place.
+                literals: list[bytes] = []
+                text = line.decode("utf-8").rstrip("\r\n")
+                while True:
+                    announced = re.search(r"\{(\d+)\}$", text)
+                    if not announced:
+                        break
+                    send(b"+ go on\r\n")
+                    literals.append(reader.read(int(announced.group(1))))
+                    text = text[:announced.start()] + f"\x00{len(literals) - 1}\x00" \
+                        + reader.readline().decode("utf-8").rstrip("\r\n")
+                tag, _, rest = text.strip().partition(" ")
                 command, _, arguments = rest.partition(" ")
                 command = command.upper()
                 by_uid = command == "UID"
@@ -220,15 +267,50 @@ class FakeImapServer:
                 self.commands.append(("UID " if by_uid else "") + command)
 
                 if command == "CAPABILITY":
-                    send(b"* CAPABILITY IMAP4rev1" + (b" IDLE" if self.idle else b"") + b"\r\n")
-                elif command == "LOGIN":
-                    if self.refuse_login:
-                        send(f"{tag} NO [AUTHENTICATIONFAILED] wrong password\r\n".encode())
+                    offers = " IDLE" if self.idle else ""
+                    if self.starttls is not None and not encrypted:
+                        offers += " STARTTLS"
+                    send(f"* CAPABILITY IMAP4rev1 AUTH=PLAIN{offers}\r\n".encode())
+                elif command == "STARTTLS":
+                    if self.starttls is None or encrypted:
+                        send(f"{tag} BAD no STARTTLS here\r\n".encode())
+                        continue
+                    send(f"{tag} OK begin\r\n".encode())
+                    plain = connection
+                    connection = self.starttls.wrap_socket(plain, server_side=True)
+                    if plain in self._connections:
+                        self._connections[self._connections.index(plain)] = connection
+                    reader = connection.makefile("rb")
+                    send = connection.sendall
+                    encrypted = True
+                    continue
+                elif command in ("LOGIN", "AUTHENTICATE"):
+                    if command == "LOGIN":
+                        user, password = (self._word(word, literals) for word in self._words(arguments)[:2])
+                    else:
+                        send(b"+ \r\n")
+                        given = base64.b64decode(reader.readline().strip()).split(b"\0")
+                        user, password = given[1].decode("utf-8"), given[2].decode("utf-8")
+                    self.sign_ins.append((command, user, password))
+                    self.signed_in_encrypted.append(encrypted)
+                    if self.refuse_login or (self.password is not None and password != self.password):
+                        send(f"{tag} NO {self.refusal}\r\n".encode())
                         continue
                     self.logins += 1
                 elif command == "LIST":
-                    for name in self.folders or ["INBOX"]:
-                        send(f'* LIST (\\HasNoChildren) "/" "{name}"\r\n'.encode())
+                    if self.listing is not None:
+                        for entry in self.listing:
+                            send(f"* LIST {entry}\r\n".encode())
+                    else:
+                        for name in self.folders or ["INBOX"]:
+                            send(f'* LIST (\\HasNoChildren) "/" "{name}"\r\n'.encode())
+                elif command == "APPEND":
+                    words = self._words(arguments)
+                    folder = self._word(words[0], literals)
+                    if folder in self.no_append or not literals:
+                        send(f"{tag} NO [TRYCREATE] no such folder\r\n".encode())
+                        continue
+                    self.appended.append((folder, literals[-1]))
                 elif command in ("EXAMINE", "SELECT"):
                     folder = arguments.strip()
                     if folder.startswith('"') and folder.endswith('"'):
@@ -246,7 +328,12 @@ class FakeImapServer:
                     if self.send_uidnext:
                         send(f"* OK [UIDNEXT {next_uid}] next\r\n".encode())
                 elif command == "SEARCH":
-                    found = self._search(selected, arguments, by_uid)
+                    words = [self._word(word, literals) for word in self._words(arguments)]
+                    self.searches.append(words)
+                    if "CHARSET" in words and not self.searches_utf8:
+                        send(f"{tag} NO [BADCHARSET (US-ASCII)] charset not supported\r\n".encode())
+                        continue
+                    found = self._search(selected, words, by_uid)
                     send(("* SEARCH" + "".join(f" {number}" for number in found) + "\r\n").encode())
                 elif command == "FETCH":
                     if not self._fetch(selected, send, arguments, by_uid):
@@ -272,12 +359,44 @@ class FakeImapServer:
             except OSError:
                 pass
 
-    def _search(self, mailbox: Mailbox, criteria: str, by_uid: bool) -> list[int]:
-        words = criteria.split()
+    @staticmethod
+    def _words(arguments: str) -> list[str]:
+        """The words of a command: quoted strings stay whole."""
+        return re.findall(r'"(?:\\.|[^"\\])*"|\S+', arguments)
+
+    @staticmethod
+    def _word(word: str, literals: list[bytes]) -> str:
+        """A word as it was meant: without its quotes, or the bytes that
+        were sent in its place."""
+        placed = re.fullmatch(r"\x00(\d+)\x00", word)
+        if placed:
+            return literals[int(placed.group(1))].decode("utf-8")
+        if word.startswith('"') and word.endswith('"') and len(word) > 1:
+            return re.sub(r"\\(.)", r"\1", word[1:-1])
+        return word
+
+    def _search(self, mailbox: Mailbox, words: list[str], by_uid: bool) -> list[int]:
         unseen = "UNSEEN" in words
-        since = None
+        since = before = None
         if "SINCE" in words:
             since = datetime.strptime(words[words.index("SINCE") + 1], "%d-%b-%Y").date()
+        if "BEFORE" in words:
+            before = datetime.strptime(words[words.index("BEFORE") + 1], "%d-%b-%Y").date()
+
+        def holds(message: dict) -> bool:
+            parsed = email.message_from_bytes(message["header"])
+
+            def said(name: str) -> str:
+                return str(email.header.make_header(email.header.decode_header(parsed.get(name, ""))))
+
+            for key, where in (
+                ("TEXT", said("From") + " " + said("Subject") + " " + message["body"].decode("utf-8", "replace")),
+                ("FROM", said("From")),
+                ("SUBJECT", said("Subject")),
+            ):
+                if key in words and words[words.index(key) + 1].casefold() not in where.casefold():
+                    return False
+            return True
         above = exactly = None
         if "UID" in words:
             wanted = words[words.index("UID") + 1]
@@ -292,6 +411,10 @@ class FakeImapServer:
             if unseen and "\\Seen" in message["flags"]:
                 continue
             if since and message["received"].date() < since:
+                continue
+            if before and message["received"].date() >= before:
+                continue
+            if not holds(message):
                 continue
             if above is not None and message["uid"] < above and message is not messages[-1]:
                 # `n:*` reaches the highest message even when it is below n.

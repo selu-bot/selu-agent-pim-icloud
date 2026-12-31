@@ -36,6 +36,9 @@ capabilities:
       update_calendar_event:
         display_name: Kalendereintrag ändern
         description: Ändere nach Bestätigung Erinnerungen, Ort, Notizen oder Titel eines bestehenden Kalendereintrags.
+      delete_calendar_event:
+        display_name: Kalendereintrag löschen
+        description: Lösche nach deiner Zustimmung einen Kalendereintrag oder einen einzelnen Termin einer Serie. Was gelöscht ist, lässt sich nicht zurückholen.
     credentials:
       EMAIL_ADDRESS:
         label: "iCloud-E-Mail-Adresse"
@@ -67,3 +70,6 @@ approval:
     pim__update_calendar_event:
       label: Kalendereintrag ändern
       message: Ich möchte diesen Kalendereintrag für dich ändern.
+    pim__delete_calendar_event:
+      label: Kalendereintrag löschen
+      message: Ich möchte diesen Kalendereintrag für dich löschen. Er lässt sich nicht zurückholen.
